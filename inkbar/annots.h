@@ -90,14 +90,16 @@ extern "C" {
 // annotation's own, not inherited. "pmd" is true when /PMD is present.
 // "parent" is /Parent when it is a reference. "tabs" is the page's /Tabs, a
 // name, or null.
-// "savedData" is true when /INKB_Gloss is a stream (INK_Annot_SavedData reads
-// it). "popup" is true when the dictionary has the key /Popup, whatever it
+// "savedData" is true when the dictionary has the key /INKB_Gloss, whatever
+// it holds (INK_Annot_SavedData gives its data only when it is a stream it
+// can decode). "popup" is true when the dictionary has the key /Popup, whatever it
 // holds, null included; "popupRef" is /Popup when it is a reference.
 // "overlayText" is /OverlayText, a text string. "callout" is /CL and "fringe"
 // /RD, arrays of numbers as written, any length (null for an entry that is
 // not a number). "lineEnding" is /LE when it is a single name ("lineEndings"
 // when it is an array). "defaultAppearanceFont" is the /BaseFont name of the
-// font the annotation's own /DA names in its first Tf, found as PDFium's
+// font the annotation's own /DA names in its first Tf, or /AcroForm's /DA
+// when the annotation has no /DA text string of its own, read as PDFium's
 // CPDF_DefaultAppearance reads /DA: the font's entry in the annotation's own
 // /DR /Font, else in /AcroForm /DR /Font, each step a dictionary and
 // /BaseFont a name; absent when neither has it.
@@ -122,11 +124,15 @@ extern "C" {
 // kept on the document. An inline image is stepped over by its bytes, to an
 // EI between white space, its colour space not looked up. The walk is
 // bounded: a report spends at most 16 Mi units reading appearances (one a
-// token, 1,024 a form stream read, one each 64 bytes decoded), and one
-// appearance holds at most 1,024 states saved by q at once, its forms'
-// included. An appearance whose walk passes either gives no
-// "appearanceText", and once the report's units are spent no free text
-// after it does; "appearanceText" is optional, so this is not "truncated".
+// token, 1,024 a form stream read, one each 64 bytes stored) and decodes at
+// most 64 MB from them; one appearance or form stream is stored in at most
+// 2 MB and decodes to at most 1 MB, with no filter or one FlateDecode (a PNG
+// predictor undone), checked before it is decoded and with the inflate
+// stopped at the cap; and one appearance holds at most 1,024 states saved by
+// q at once, its forms' included. A walk that meets a stream past those caps
+// or with another filter, or passes either limit, gives no "appearanceText",
+// and once the report's units or bytes are spent no free text after it
+// does; "appearanceText" is optional, so this is not "truncated".
 char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index);
 
 // The saved data of an annotation Inkbar wrote: its /INKB_Gloss stream,

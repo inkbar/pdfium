@@ -5668,7 +5668,8 @@ function savedIds(doc, encrypted = false) {
     const { annots } = takeJson(m._INK_Annots_Page(doc, 0))
     assert.deepEqual(
       annots.map((a) => [a.objectNumber, a.savedData === true]),
-      [[6, false], [7, false], [8, true], [9, true], [10, true], [11, true], [12, true], [13, true], [22, true], [23, true]],
+      [[6, true], [7, true], [8, true], [9, true], [10, true], [11, true], [12, true], [13, true], [22, true], [23, true]],
+      'the key flags saved data, whatever it holds',
     )
     assert.deepEqual([...savedData(doc, 0, 22, 0)], [1, 2, 3, 4, 2, 3, 4, 5], 'a PNG predictor is undone')
     assert.equal(savedData(doc, 0, 23, 0), null, 'a TIFF predictor')
@@ -5703,7 +5704,7 @@ function savedIds(doc, encrypted = false) {
     '',
     {
       page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 19 0 R]',
-      catalog: '/AcroForm << /Fields [] /DR << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>',
+      catalog: '/AcroForm << /Fields [] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>',
     },
     [
       freeText('/AP << /N 13 0 R >> /DA (/Nope 9 Tf 0 g) /Popup 12 0 R'),
@@ -5741,7 +5742,8 @@ function savedIds(doc, encrypted = false) {
     assert.deepEqual([at(8).lineEnding, at(8).lineEndings], [undefined, ['None', 'OpenArrow']])
     assert.deepEqual(
       [6, 7, 8, 9].map((n) => at(n).defaultAppearanceFont),
-      [undefined, undefined, 'Courier-Bold', 'Helvetica'],
+      [undefined, 'Helvetica', 'Courier-Bold', 'Helvetica'],
+      'an own /DA, then /AcroForm /DA for a free text with none',
     )
     assert.deepEqual([at(6).popup, at(6).popupRef, at(7).popup, 'popupRef' in at(7), 'popup' in at(8)], [true, [12, 0], true, false, false])
     assert.equal(at(11).overlayText, 'Hi')
@@ -5773,11 +5775,14 @@ function savedIds(doc, encrypted = false) {
     assert.deepEqual([annots[0].appearanceText, annots[1].appearanceText, truncated], [undefined, undefined, false])
     assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before), 'the annotation report changed what a save writes')
   })
-  const hostile = onePagePdf('', { page: '/Annots [6 0 R 7 0 R]', resources: '/ColorSpace << /CS0 [/CalRGB << /WhitePoint [0.95 1 1.09] >>] >>' }, [
+  const hostile = onePagePdf('', { page: '/Annots [6 0 R 7 0 R 10 0 R]', resources: '/ColorSpace << /CS0 [/CalRGB << /WhitePoint [0.95 1 1.09] >>] >>' }, [
     freeText(8),
     freeText(9),
     form(font, `${'q '.repeat(100000)}${text}`),
     form(font, `q BI /W 2 /H 1 /CS /CS0 /BPC 8 ID \x00EI\xffEI\x01 EI Q 0.25 g ${text}`),
+    freeText(11),
+    // 64 MB of spaces, then text: Flate-compressed to about 64 KB.
+    form(font, Buffer.concat([Buffer.alloc(64 * 1024 * 1024, 0x20), Buffer.from(text)])),
   ])
   withPdf(hostile, (doc) => {
     const before = saveWith(doc, NO_INCREMENTAL)
@@ -5786,6 +5791,7 @@ function savedIds(doc, encrypted = false) {
     assert.ok(Date.now() - started < 5000, `100,000 q took ${Date.now() - started} ms`)
     assert.equal(annots[0].appearanceText, undefined, '100,000 saved states')
     assert.deepEqual(annots[1].appearanceText, { fontSize: 9, color: [0.25] }, 'text after an inline image')
+    assert.equal(annots[2].appearanceText, undefined, 'a stream that inflates to 64 MB')
     assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before), 'the annotation report changed what a save writes')
   })
 }

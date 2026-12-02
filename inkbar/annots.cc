@@ -31,7 +31,6 @@
 #include "core/fpdfapi/parser/cpdf_object.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_stream.h"
-#include "core/fpdfapi/parser/cpdf_stream_acc.h"
 #include "core/fpdfapi/parser/fpdf_parser_utility.h"
 #include "core/fpdfdoc/cpdf_annot.h"
 #include "core/fpdfdoc/cpdf_defaultappearance.h"
@@ -127,10 +126,17 @@ constexpr int kMaxFormDepth = 64;
 constexpr size_t kMaxSavedStates = 1024;
 // The work one report may spend reading free text appearances: a unit for
 // each token, 1,024 for each form stream read, and one for each 64 bytes
-// decoded. A real appearance takes a few hundred; once a report has spent
+// stored. A real appearance takes a few hundred; once a report has spent
 // it, the free texts after it get no "appearanceText".
 constexpr size_t kMaxStyleWork = 16 * 1024 * 1024;
 constexpr size_t kFormWork = 1024;
+// The most one appearance or form stream may decode to, and be stored in; a
+// real free text appearance is a few KB. A larger one, or one with a filter
+// other than one FlateDecode, stops the walk.
+constexpr size_t kMaxAppearanceBytes = 1024 * 1024;
+constexpr size_t kMaxAppearanceStoredBytes = 2 * 1024 * 1024;
+// The most bytes one report may decode from appearance streams.
+constexpr size_t kMaxStyleDecodeBytes = 64 * 1024 * 1024;
 // The most operands kept for an operator, as PDFium's content parser keeps.
 constexpr size_t kMaxOperands = 16;
 
@@ -150,8 +156,9 @@ struct Context {
   std::map<const CPDF_Stream*,
            std::pair<RetainPtr<const CPDF_Stream>, std::optional<TextStyle>>>
       styles;
-  // What is left of kMaxStyleWork.
+  // What is left of kMaxStyleWork and of kMaxStyleDecodeBytes.
   size_t style_work = kMaxStyleWork;
+  size_t style_decode = kMaxStyleDecodeBytes;
 };
 
 // The page's /Resources, from it or the nearest /Parent that has them, as
@@ -203,8 +210,10 @@ struct Operand {
 // once that is spent or kMaxSavedStates states are saved.
 class StyleReader {
  public:
-  StyleReader(const CPDF_Dictionary* page_resources, size_t* work)
-      : page_resources_(page_resources), work_(work) {}
+  StyleReader(const CPDF_Dictionary* page_resources,
+              size_t* work,
+              size_t* decode)
+      : page_resources_(page_resources), work_(work), decode_(decode) {}
 
   std::optional<TextStyle> Read(const CPDF_Stream* stream) {
     std::optional<TextStyle> style;
@@ -294,12 +303,22 @@ class StyleReader {
     // with; the text matrix starts afresh.
     state.ctm = dict->GetMatrixFor("Matrix") * state.ctm;
     state.text_matrix = CFX_Matrix();
-    auto acc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(stream));
-    acc->LoadAllDataFiltered();
-    const pdfium::span<const uint8_t> data = acc->GetSpan();
-    if (!Work(data.size() / 64)) {
+    // Charged and bounded before anything is decoded: a stream stored or
+    // decoding past its cap, or past what the report may still decode, stops
+    // the walk.
+    const size_t stored = stream->GetRawSize();
+    if (stored > kMaxAppearanceStoredBytes || !Work(stored / 64)) {
+      stopped_ = true;
       return false;
     }
+    std::optional<DataVector<uint8_t>> decoded = inkbar::report::DecodeWhole(
+        stream, std::min(kMaxAppearanceBytes, *decode_));
+    if (!decoded.has_value()) {
+      stopped_ = true;
+      return false;
+    }
+    *decode_ -= decoded->size();
+    const pdfium::span<const uint8_t> data = decoded.value();
     CPDF_StreamParser parser(data);
     std::vector<Operand> operands;
     std::vector<StyleState> saved;
@@ -486,6 +505,7 @@ class StyleReader {
 
   const CPDF_Dictionary* const page_resources_;
   size_t* const work_;
+  size_t* const decode_;
   // The states q holds saved over the whole walk.
   size_t saved_held_ = 0;
   // The work or the saved states ran out: no style is given.
@@ -511,7 +531,8 @@ const std::optional<TextStyle>& AppearanceStyle(Context* context,
     return known->second.second;
   }
   std::optional<TextStyle> style =
-      StyleReader(context->page_resources.Get(), &context->style_work)
+      StyleReader(context->page_resources.Get(), &context->style_work,
+                  &context->style_decode)
           .Read(stream.Get());
   const CPDF_Stream* key = stream.Get();
   return context->styles
@@ -564,7 +585,8 @@ void AppendAppearanceText(std::string* out,
 }
 
 // ,"defaultAppearanceFont": the /BaseFont of the font the annotation's own
-// /DA names in its Tf, through its /DR, then /AcroForm's.
+// /DA names in its first Tf (/AcroForm's /DA when it has none of its own),
+// through its /DR, then /AcroForm's.
 void AppendDefaultAppearanceFont(std::string* out,
                                  CPDF_Document* doc,
                                  const CPDF_Dictionary* annot,
@@ -572,7 +594,15 @@ void AppendDefaultAppearanceFont(std::string* out,
                                  bool* cut) {
   RetainPtr<const CPDF_Object> da = EntryFor(annot, "DA");
   if (!da || !da->IsString()) {
-    return;
+    const CPDF_Dictionary* root = doc->GetRoot();
+    RetainPtr<const CPDF_Object> acro_form =
+        root ? EntryFor(root, "AcroForm") : nullptr;
+    da = acro_form && acro_form->IsDictionary()
+             ? EntryFor(acro_form->AsDictionary(), "DA")
+             : nullptr;
+    if (!da || !da->IsString()) {
+      return;
+    }
   }
   std::optional<CPDF_DefaultAppearance::FontNameAndSize> font =
       CPDF_DefaultAppearance(da->GetString()).GetFont();
@@ -676,8 +706,7 @@ void AppendAnnot(std::string* out,
     AppendNextKey(out, "parent");
     AppendRef(out, parent.Get());
   }
-  RetainPtr<const CPDF_Object> gloss = EntryFor(annot, "INKB_Gloss");
-  if (gloss && gloss->IsStream()) {
+  if (annot->KeyExist("INKB_Gloss")) {
     AppendNextKey(out, "savedData");
     out->append("true");
   }
