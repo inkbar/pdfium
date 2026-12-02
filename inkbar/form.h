@@ -56,8 +56,9 @@ extern "C" {
 // reference is in "refs", whatever it refers to, a text string included; one
 // written as a string is in "fields"; any other is left out. PDF.js reads
 // /Fields the same way. "flags" is /Flags as an integer, 0 when it is not a
-// number. A submit's "fileKind" says what /F is (absent when /F is absent or
-// null): a string, whose text is "file", a file specification dictionary,
+// number. "submit" is null when the report's budget could not take it. A
+// submit's "fileKind" says what /F is (absent when /F is absent or null): a
+// string, whose text is "file", a file specification dictionary,
 // whose /F and /UF text strings are "specFile" and "specUnicodeFile" (each
 // absent when that entry is not a string), or anything else; nothing judges
 // them or builds an address from them. A GoTo's "destination" is its /D,

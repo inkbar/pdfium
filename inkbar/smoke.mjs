@@ -3470,12 +3470,12 @@ function checkFacts(module, doc, index, label) {
   fresh.HEAPU8.set(pdf, buf)
   const doc = fresh._FPDF_LoadMemDocument64(buf, pdf.length, 0)
   assert.notEqual(doc, 0)
-  const misses = fresh._INK_Fonts_TakeMisses()
+  fresh._INK_Fonts_TakeMisses()
   const ptr = fresh._INK_Annots_Page(doc, 0)
   const annots = JSON.parse(cString(ptr, fresh)).annots
   fresh._INK_Json_Free(ptr)
   assert.deepEqual(annots[0].appearanceText, { fontSize: 40, color: [0] })
-  assert.equal(fresh._INK_Fonts_TakeMisses(), misses, 'INK_Annots_Page loaded a font')
+  assert.equal(fresh._INK_Fonts_TakeMisses(), 0, 'INK_Annots_Page loaded a font')
   // A render then asks for the face, as it would have without the report.
   freshRender(fresh, doc)
   assert.equal(fresh._INK_Fonts_TakeMisses(), FONT_KEYS.simplifiedChinese, 'the render did not ask for the GB1 face')
@@ -5748,6 +5748,45 @@ function savedIds(doc, encrypted = false) {
     assert.equal(at(12).savedData, undefined)
     assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), 'the annotation report changed what a save writes')
     assert.ok(sameSave(saveWith(doc, 1), before[1]), 'the annotation report changed what an incremental save writes')
+  })
+}
+
+{
+  // Free text appearances made to cost: 40 forms each painting the next
+  // twice (2^40 reads unbounded) spend the report's work and give no style,
+  // nor does the free text after them; 100,000 q before the text pass the
+  // saved states an appearance may hold. An inline image with a named colour
+  // space is stepped over, and the text after it still gives its style.
+  const font = '/Resources << /Font << /F1 5 0 R >> >>'
+  const freeText = (ap) => `<< /Type /Annot /Subtype /FreeText /Rect [0 0 100 50] /AP << /N ${ap} 0 R >> >>`
+  const form = (resources, content) => streamObject(`/Type /XObject /Subtype /Form /BBox [0 0 100 50] ${resources}`, content)
+  const chain = Array.from({ length: 40 }, (_, i) =>
+    i < 39 ? form(`/Resources << /XObject << /X ${9 + i} 0 R >> >>`, '/X Do /X Do') : form('', '0 0 m 1 1 l S'),
+  )
+  const text = 'BT /F1 9 Tf (A) Tj ET'
+  const pdf = onePagePdf('', { page: '/Annots [6 0 R 7 0 R]' }, [freeText(8), freeText(48), ...chain, form(font, text)])
+  withPdf(pdf, (doc) => {
+    const before = saveWith(doc, NO_INCREMENTAL)
+    const started = Date.now()
+    const { annots, truncated } = takeJson(m._INK_Annots_Page(doc, 0))
+    assert.ok(Date.now() - started < 5000, `the doubling forms took ${Date.now() - started} ms`)
+    assert.deepEqual([annots[0].appearanceText, annots[1].appearanceText, truncated], [undefined, undefined, false])
+    assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before), 'the annotation report changed what a save writes')
+  })
+  const hostile = onePagePdf('', { page: '/Annots [6 0 R 7 0 R]', resources: '/ColorSpace << /CS0 [/CalRGB << /WhitePoint [0.95 1 1.09] >>] >>' }, [
+    freeText(8),
+    freeText(9),
+    form(font, `${'q '.repeat(100000)}${text}`),
+    form(font, `q BI /W 2 /H 1 /CS /CS0 /BPC 8 ID \x00EI\xffEI\x01 EI Q 0.25 g ${text}`),
+  ])
+  withPdf(hostile, (doc) => {
+    const before = saveWith(doc, NO_INCREMENTAL)
+    const started = Date.now()
+    const { annots } = takeJson(m._INK_Annots_Page(doc, 0))
+    assert.ok(Date.now() - started < 5000, `100,000 q took ${Date.now() - started} ms`)
+    assert.equal(annots[0].appearanceText, undefined, '100,000 saved states')
+    assert.deepEqual(annots[1].appearanceText, { fontSize: 9, color: [0.25] }, 'text after an inline image')
+    assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before), 'the annotation report changed what a save writes')
   })
 }
 

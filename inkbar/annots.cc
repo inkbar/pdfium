@@ -23,7 +23,6 @@
 
 #include "core/fpdfapi/page/cpdf_form.h"
 #include "core/fpdfapi/page/cpdf_page.h"
-#include "core/fpdfapi/page/cpdf_streamcontentparser.h"
 #include "core/fpdfapi/page/cpdf_streamparser.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
@@ -122,8 +121,16 @@ void AppendNameFor(std::string* out,
 
 // The deepest the forms an appearance paints are followed.
 constexpr int kMaxFormDepth = 64;
-// The most graphics states q saves before Q restores one.
-constexpr size_t kMaxSavedStates = 65536;
+// The most graphics states q may hold saved at once over the whole walk of
+// one appearance, the forms it paints included; a real appearance nests a
+// handful. Past it the walk stops and gives no style.
+constexpr size_t kMaxSavedStates = 1024;
+// The work one report may spend reading free text appearances: a unit for
+// each token, 1,024 for each form stream read, and one for each 64 bytes
+// decoded. A real appearance takes a few hundred; once a report has spent
+// it, the free texts after it get no "appearanceText".
+constexpr size_t kMaxStyleWork = 16 * 1024 * 1024;
+constexpr size_t kFormWork = 1024;
 // The most operands kept for an operator, as PDFium's content parser keeps.
 constexpr size_t kMaxOperands = 16;
 
@@ -143,6 +150,8 @@ struct Context {
   std::map<const CPDF_Stream*,
            std::pair<RetainPtr<const CPDF_Stream>, std::optional<TextStyle>>>
       styles;
+  // What is left of kMaxStyleWork.
+  size_t style_work = kMaxStyleWork;
 };
 
 // The page's /Resources, from it or the nearest /Parent that has them, as
@@ -189,19 +198,72 @@ struct Operand {
 // the fill colour operators (g, rg, k, cs, sc, scn) and Do of a form, whose
 // /Matrix and resources it applies as PDFium does, and stops at the first
 // operator that shows text (Tj, ', " with a string that is not empty, TJ with
-// a string) once a Tf has set a font.
+// a string) once a Tf has set a font. An inline image is stepped over by
+// its bytes. The walk takes its work from |*work|, and stops with no style
+// once that is spent or kMaxSavedStates states are saved.
 class StyleReader {
  public:
-  StyleReader(CPDF_Document* doc, const CPDF_Dictionary* page_resources)
-      : doc_(doc), page_resources_(page_resources) {}
+  StyleReader(const CPDF_Dictionary* page_resources, size_t* work)
+      : page_resources_(page_resources), work_(work) {}
 
   std::optional<TextStyle> Read(const CPDF_Stream* stream) {
     std::optional<TextStyle> style;
     ReadForm(stream, nullptr, StyleState(), 0, &style);
+    if (stopped_) {
+      return std::nullopt;
+    }
     return style;
   }
 
  private:
+  // Takes |units| of work; false, and the walk stopped, once it is spent.
+  bool Work(size_t units) {
+    if (stopped_ || units > *work_) {
+      *work_ = 0;
+      stopped_ = true;
+      return false;
+    }
+    *work_ -= units;
+    return true;
+  }
+
+  // Steps over an inline image after its BI: its dictionary up to ID, then
+  // its data up to an EI between white space (or the end), found by its
+  // bytes. Its colour space is not looked up.
+  bool SkipInlineImage(CPDF_StreamParser* parser,
+                       pdfium::span<const uint8_t> data) {
+    while (true) {
+      const CPDF_StreamParser::ElementType type = parser->ParseNextElement();
+      if (!Work(1)) {
+        return false;
+      }
+      if (type == CPDF_StreamParser::ElementType::kEndOfData) {
+        return true;
+      }
+      if (type == CPDF_StreamParser::ElementType::kKeyword &&
+          parser->GetWord() == "ID") {
+        break;
+      }
+    }
+    const auto white = [&data](size_t i) {
+      return PDFCharIsWhitespace(data[i]);
+    };
+    size_t i = parser->GetPos();
+    // The one white space byte after ID.
+    if (i < data.size() && white(i)) {
+      ++i;
+    }
+    for (; i + 1 < data.size(); ++i) {
+      if (data[i] == 'E' && data[i + 1] == 'I' && (i == 0 || white(i - 1)) &&
+          (i + 2 == data.size() || white(i + 2))) {
+        parser->SetPos(static_cast<uint32_t>(i + 2));
+        return true;
+      }
+    }
+    parser->SetPos(static_cast<uint32_t>(data.size()));
+    return true;
+  }
+
   // Reads one form with |state| as it stands where it is painted; returns
   // whether it found text, and then sets |*style|.
   bool ReadForm(const CPDF_Stream* stream,
@@ -209,7 +271,8 @@ class StyleReader {
                 StyleState state,
                 int depth,
                 std::optional<TextStyle>* style) {
-    if (depth > kMaxFormDepth || !chain_.insert(stream).second) {
+    if (stopped_ || depth > kMaxFormDepth || !chain_.insert(stream).second ||
+        !Work(kFormWork)) {
       return false;
     }
     const bool found =
@@ -233,9 +296,19 @@ class StyleReader {
     state.text_matrix = CFX_Matrix();
     auto acc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(stream));
     acc->LoadAllDataFiltered();
-    CPDF_StreamParser parser(acc->GetSpan());
+    const pdfium::span<const uint8_t> data = acc->GetSpan();
+    if (!Work(data.size() / 64)) {
+      return false;
+    }
+    CPDF_StreamParser parser(data);
     std::vector<Operand> operands;
     std::vector<StyleState> saved;
+    // The states this form leaves saved are given back when it ends.
+    struct Release {
+      size_t* held;
+      std::vector<StyleState>* saved;
+      ~Release() { *held -= saved->size(); }
+    } release{&saved_held_, &saved};
     const auto number = [&operands](size_t from_end) {
       return from_end < operands.size() &&
                      operands[operands.size() - 1 - from_end].is_number
@@ -248,7 +321,7 @@ class StyleReader {
     };
     while (true) {
       const CPDF_StreamParser::ElementType type = parser.ParseNextElement();
-      if (type == CPDF_StreamParser::ElementType::kEndOfData) {
+      if (type == CPDF_StreamParser::ElementType::kEndOfData || !Work(1)) {
         return false;
       }
       if (type != CPDF_StreamParser::ElementType::kKeyword) {
@@ -270,13 +343,17 @@ class StyleReader {
       const ByteString op(parser.GetWord());
       const Operand* last = operands.empty() ? nullptr : &operands.back();
       if (op == "q") {
-        if (saved.size() < kMaxSavedStates) {
-          saved.push_back(state);
+        if (saved_held_ == kMaxSavedStates) {
+          stopped_ = true;
+          return false;
         }
+        saved.push_back(state);
+        ++saved_held_;
       } else if (op == "Q") {
         if (!saved.empty()) {
           state = std::move(saved.back());
           saved.pop_back();
+          --saved_held_;
         }
       } else if (op == "cm") {
         state.ctm = matrix() * state.ctm;
@@ -321,16 +398,13 @@ class StyleReader {
             ReadForm(form.Get(), resources, state, depth + 1, style)) {
           return true;
         }
+        if (stopped_) {
+          return false;
+        }
       } else if (op == "BI") {
-        // An inline image's data, skipped as PDFium skips it.
-        CPDF_StreamContentParser::ReadInlineImage(
-            &parser, doc_, [&](const ByteString& name) {
-              RetainPtr<const CPDF_Dictionary> spaces =
-                  CPDF_Form::ChooseResourcesOfType(resources, page_resources_,
-                                                   "ColorSpace");
-              return spaces ? spaces->GetDirectObjectFor(name.AsStringView())
-                            : nullptr;
-            });
+        if (!SkipInlineImage(&parser, data)) {
+          return false;
+        }
       } else if ((op == "Tj" || op == "'" || op == "\"" || op == "TJ") &&
                  state.has_font && Shows(op, last)) {
         style->emplace();
@@ -410,8 +484,12 @@ class StyleReader {
     }
   }
 
-  CPDF_Document* const doc_;
   const CPDF_Dictionary* const page_resources_;
+  size_t* const work_;
+  // The states q holds saved over the whole walk.
+  size_t saved_held_ = 0;
+  // The work or the saved states ran out: no style is given.
+  bool stopped_ = false;
   // The forms being read, outermost first, so a form that paints itself
   // stops.
   std::set<const CPDF_Stream*> chain_;
@@ -433,7 +511,7 @@ const std::optional<TextStyle>& AppearanceStyle(Context* context,
     return known->second.second;
   }
   std::optional<TextStyle> style =
-      StyleReader(context->doc, context->page_resources.Get())
+      StyleReader(context->page_resources.Get(), &context->style_work)
           .Read(stream.Get());
   const CPDF_Stream* key = stream.Get();
   return context->styles

@@ -119,7 +119,14 @@ extern "C" {
 // absent when the stream gives no answer (a size that is not finite, a
 // colour in any other space or a pattern); the object is absent when the
 // stream shows no text. Each stream is read once a report, and nothing is
-// kept on the document.
+// kept on the document. An inline image is stepped over by its bytes, to an
+// EI between white space, its colour space not looked up. The walk is
+// bounded: a report spends at most 16 Mi units reading appearances (one a
+// token, 1,024 a form stream read, one each 64 bytes decoded), and one
+// appearance holds at most 1,024 states saved by q at once, its forms'
+// included. An appearance whose walk passes either gives no
+// "appearanceText", and once the report's units are spent no free text
+// after it does; "appearanceText" is optional, so this is not "truncated".
 char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index);
 
 // The saved data of an annotation Inkbar wrote: its /INKB_Gloss stream,
