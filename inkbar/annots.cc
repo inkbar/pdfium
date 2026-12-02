@@ -1,25 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Edward Coleridge Smith
 //
-// See annots.h. The reports read dictionaries directly; the draw goes through
-// EPDF_RenderAnnotBitmap, which draws without writing.
+// See annots.h. The reports read dictionaries directly, and a free text's
+// appearance stream through PDFium's parsed objects of it (CPDF_Form); the
+// draw goes through EPDF_RenderAnnotBitmap, which draws without writing.
 
 #include "inkbar/annots.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #include <algorithm>
+#include <cmath>
+#include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "core/fpdfapi/page/cpdf_color.h"
+#include "core/fpdfapi/page/cpdf_colorspace.h"
+#include "core/fpdfapi/page/cpdf_colorstate.h"
+#include "core/fpdfapi/page/cpdf_form.h"
+#include "core/fpdfapi/page/cpdf_formobject.h"
 #include "core/fpdfapi/page/cpdf_page.h"
+#include "core/fpdfapi/page/cpdf_textobject.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
 #include "core/fpdfapi/parser/cpdf_number.h"
 #include "core/fpdfapi/parser/cpdf_object.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
+#include "core/fpdfapi/parser/cpdf_stream.h"
+#include "core/fpdfdoc/cpdf_annot.h"
+#include "core/fpdfdoc/cpdf_defaultappearance.h"
+#include "core/fxcrt/fx_coordinates.h"
 #include "core/fxcrt/retain_ptr.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
 #include "inkbar/json.h"
@@ -102,11 +119,215 @@ void AppendNameFor(std::string* out,
   AppendFileName(out, value->GetString(), budget, cut);
 }
 
+// The deepest a walk of the forms an appearance paints goes.
+constexpr int kMaxFormDepth = 64;
+
+// The text style of the first text an appearance stream shows: the font size
+// scaled to the stream's space (not finite when none) and the fill colour's
+// components (empty when none can be given).
+struct TextStyle {
+  float font_size = NAN;
+  std::vector<float> color;
+};
+
+// What the annotations of one report share: the document, the page's
+// resources, and each appearance stream's text style, read once a report.
+struct Context {
+  CPDF_Document* doc;
+  RetainPtr<const CPDF_Dictionary> page_resources;
+  std::map<const CPDF_Stream*,
+           std::pair<RetainPtr<const CPDF_Stream>, std::optional<TextStyle>>>
+      styles;
+};
+
+// The page's /Resources, from it or the nearest /Parent that has them, as
+// CPDF_Page finds them.
+RetainPtr<const CPDF_Dictionary> PageResources(const CPDF_Dictionary* page) {
+  std::set<const CPDF_Dictionary*> seen;
+  RetainPtr<const CPDF_Dictionary> level = pdfium::WrapRetain(page);
+  for (int depth = 0; level && depth <= inkbar::report::kMaxDepth &&
+                      seen.insert(level.Get()).second;
+       ++depth) {
+    if (RetainPtr<const CPDF_Dictionary> resources =
+            level->GetDictFor("Resources")) {
+      return resources;
+    }
+    level = level->GetDictFor("Parent");
+  }
+  return nullptr;
+}
+
+// The first text object |holder| shows, in its objects' order and the forms
+// they paint depth first, with in |*to_top| the matrix from its text space to
+// the outermost form's space: its text matrix (/Tm, the CTM and the form's
+// own /Matrix), then |above|, the matrices of the forms that paint it.
+const CPDF_TextObject* FirstText(const CPDF_PageObjectHolder* holder,
+                                 const CFX_Matrix& above,
+                                 int depth,
+                                 CFX_Matrix* to_top) {
+  for (size_t i = 0; i < holder->GetPageObjectCount(); ++i) {
+    const CPDF_PageObject* object = holder->GetPageObjectByIndex(i);
+    if (!object) {
+      continue;
+    }
+    if (const CPDF_TextObject* text = object->AsText()) {
+      *to_top = text->GetTextMatrix() * above;
+      return text;
+    }
+    const CPDF_FormObject* form = object->AsForm();
+    if (form && form->form() && depth < kMaxFormDepth) {
+      if (const CPDF_TextObject* text = FirstText(
+              form->form(), form->form_matrix() * above, depth + 1, to_top)) {
+        return text;
+      }
+    }
+  }
+  return nullptr;
+}
+
+// The components of a fill colour in a gray, RGB or CMYK space (device,
+// calibrated or ICC based), empty for any other. A stream that sets no fill
+// colour fills with the initial one, DeviceGray 0, which PDFium keeps as no
+// colour and draws black.
+std::vector<float> FillComponents(const CPDF_TextObject* text) {
+  const CPDF_Color* fill = text->color_state().GetFillColor();
+  if (!fill || (fill->IsNull() && !fill->GetColorSpace())) {
+    return {0.0f};
+  }
+  if (fill->IsNull() || fill->IsPattern() || !fill->GetColorSpace()) {
+    return {};
+  }
+  switch (fill->GetColorSpace()->GetFamily()) {
+    case CPDF_ColorSpace::Family::kDeviceGray:
+    case CPDF_ColorSpace::Family::kDeviceRGB:
+    case CPDF_ColorSpace::Family::kDeviceCMYK:
+    case CPDF_ColorSpace::Family::kCalGray:
+    case CPDF_ColorSpace::Family::kCalRGB:
+    case CPDF_ColorSpace::Family::kICCBased:
+      break;
+    default:
+      return {};
+  }
+  pdfium::span<const float> components = fill->GetRawNonPatternComps();
+  if (components.size() != 1 && components.size() != 3 &&
+      components.size() != 4) {
+    return {};
+  }
+  return std::vector<float>(components.begin(), components.end());
+}
+
+// The text style of |annot|'s normal appearance, as CPDF_Annot chooses it
+// (/AP /N, or its state under /AS), parsed with the page's resources as a
+// fallback, as it is drawn; nullopt when it has none or shows no text.
+const std::optional<TextStyle>& AppearanceStyle(Context* context,
+                                                const CPDF_Dictionary* annot) {
+  static const std::optional<TextStyle> kNone;
+  RetainPtr<CPDF_Stream> stream =
+      GetAnnotAP(annot, CPDF_Annot::AppearanceMode::kNormal);
+  if (!stream) {
+    return kNone;
+  }
+  const auto known = context->styles.find(stream.Get());
+  if (known != context->styles.end()) {
+    return known->second.second;
+  }
+  const CPDF_Stream* key = stream.Get();
+  RetainPtr<const CPDF_Stream> hold = stream;
+  std::optional<TextStyle> style;
+  {
+    // The form only reads its stream and the resources; it takes mutable
+    // ones for its type.
+    CPDF_Form form(context->doc,
+                   pdfium::WrapRetain(const_cast<CPDF_Dictionary*>(
+                       context->page_resources.Get())),
+                   std::move(stream));
+    form.ParseContent();
+    CFX_Matrix to_top;
+    if (const CPDF_TextObject* text =
+            FirstText(&form, CFX_Matrix(), 0, &to_top)) {
+      style.emplace();
+      style->font_size = text->GetFontSize() * to_top.GetYUnit();
+      style->color = FillComponents(text);
+    }
+  }
+  return context->styles
+      .emplace(key, std::make_pair(std::move(hold), std::move(style)))
+      .first->second.second;
+}
+
+// ,"appearanceText":{ "fontSize": n, "color": [...] } for a free text whose
+// appearance shows text; each key left out when the stream gives none.
+void AppendAppearanceText(std::string* out,
+                          Context* context,
+                          const CPDF_Dictionary* annot,
+                          Budget* budget,
+                          bool* cut) {
+  if (annot->GetNameFor("Subtype") != "FreeText") {
+    return;
+  }
+  const std::optional<TextStyle>& style = AppearanceStyle(context, annot);
+  if (!style.has_value()) {
+    return;
+  }
+  // The keys and at most five numbers.
+  if (!budget->Take(kItemCost + 5 * 16)) {
+    *cut = true;
+    return;
+  }
+  std::string body;
+  if (std::isfinite(style->font_size)) {
+    AppendNextKey(&body, "fontSize");
+    inkbar::json::AppendShortestNumber(&body, style->font_size);
+  }
+  if (!style->color.empty()) {
+    AppendNextKey(&body, "color");
+    body.push_back('[');
+    for (size_t i = 0; i < style->color.size(); ++i) {
+      if (i > 0) {
+        body.push_back(',');
+      }
+      inkbar::json::AppendShortestNumber(&body, style->color[i]);
+    }
+    body.push_back(']');
+  }
+  AppendNextKey(out, "appearanceText");
+  out->push_back('{');
+  if (!body.empty()) {
+    out->append(body, 1, std::string::npos);
+  }
+  out->push_back('}');
+}
+
+// ,"defaultAppearanceFont": the /BaseFont of the font the annotation's own
+// /DA names in its Tf, through its /DR, then /AcroForm's.
+void AppendDefaultAppearanceFont(std::string* out,
+                                 CPDF_Document* doc,
+                                 const CPDF_Dictionary* annot,
+                                 Budget* budget,
+                                 bool* cut) {
+  RetainPtr<const CPDF_Object> da = EntryFor(annot, "DA");
+  if (!da || !da->IsString()) {
+    return;
+  }
+  std::optional<CPDF_DefaultAppearance::FontNameAndSize> font =
+      CPDF_DefaultAppearance(da->GetString()).GetFont();
+  if (!font.has_value() || font->name.IsEmpty()) {
+    return;
+  }
+  std::optional<ByteString> base =
+      inkbar::report::BaseFontFor(doc, annot, font->name);
+  if (base.has_value()) {
+    AppendNextKey(out, "defaultAppearanceFont");
+    AppendFileName(out, base.value(), budget, cut);
+  }
+}
+
 // Writes as much of the entry as |budget| allows, and says "truncated" when
 // it cut anything.
 void AppendAnnot(std::string* out,
                  size_t index,
                  const CPDF_Dictionary* annot,
+                 Context* context,
                  Budget* budget) {
   bool cut = false;
   out->push_back('{');
@@ -190,6 +411,26 @@ void AppendAnnot(std::string* out,
     AppendNextKey(out, "parent");
     AppendRef(out, parent.Get());
   }
+  RetainPtr<const CPDF_Object> gloss = EntryFor(annot, "INKB_Gloss");
+  if (gloss && gloss->IsStream()) {
+    AppendNextKey(out, "savedData");
+    out->append("true");
+  }
+  if (annot->KeyExist("Popup")) {
+    AppendNextKey(out, "popup");
+    out->append("true");
+    RetainPtr<const CPDF_Object> popup = annot->GetObjectFor("Popup");
+    if (popup && popup->IsReference()) {
+      AppendNextKey(out, "popupRef");
+      AppendRef(out, popup.Get());
+    }
+  }
+  AppendTextFor(out, annot, "OverlayText", "overlayText", budget, &cut);
+  AppendNumbersFor(out, annot, "CL", "callout", budget, &cut);
+  AppendNumbersFor(out, annot, "RD", "fringe", budget, &cut);
+  AppendNameFor(out, annot, "LE", "lineEnding", budget, &cut);
+  AppendDefaultAppearanceFont(out, context->doc, annot, budget, &cut);
+  AppendAppearanceText(out, context, annot, budget, &cut);
   if (cut) {
     AppendNextKey(out, "truncated");
     out->append("true");
@@ -237,6 +478,7 @@ char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index) {
     out.append("null");
   }
   out.append(",\"annots\":[");
+  Context context{pdf, PageResources(page.Get()), {}};
   size_t listed = 0;
   RetainPtr<const CPDF_Array> annots = page->GetArrayFor("Annots");
   for (size_t i = 0; annots && i < annots->size(); ++i) {
@@ -255,7 +497,7 @@ char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index) {
     if (listed > 0) {
       out.push_back(',');
     }
-    AppendAnnot(&out, i, annot, &budget);
+    AppendAnnot(&out, i, annot, &context, &budget);
     // The budget charges at least what is written; this is a backstop.
     if (out.size() > kMaxReportBytes - kClosing) {
       out.resize(mark);
@@ -273,6 +515,55 @@ char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index) {
   out.append(Boolean(truncated));
   out.push_back('}');
   return inkbar::report::Copy(out);
+}
+
+uint8_t* INK_Annot_SavedData(FPDF_DOCUMENT doc,
+                             int page_index,
+                             int object_number,
+                             int generation,
+                             int* out_size) {
+  ScopedFPDFDocumentView view(doc);
+  CPDF_Document* pdf = view.Get();
+  if (!pdf || !out_size || page_index < 0 ||
+      page_index >= pdf->GetPageCount() || object_number <= 0 ||
+      generation < 0) {
+    return nullptr;
+  }
+  RetainPtr<const CPDF_Dictionary> page = pdf->GetPageDictionary(page_index);
+  RetainPtr<const CPDF_Array> annots =
+      page ? page->GetArrayFor("Annots") : nullptr;
+  for (size_t i = 0; annots && i < annots->size(); ++i) {
+    RetainPtr<const CPDF_Object> entry = annots->GetObjectAt(i);
+    const CPDF_Reference* ref = entry ? entry->AsReference() : nullptr;
+    if (!ref || ref->GetRefObjNum() != static_cast<uint32_t>(object_number)) {
+      continue;
+    }
+    RetainPtr<const CPDF_Dictionary> annot = ToDictionary(ref->GetDirect());
+    if (!annot || annot->GetGenNum() != static_cast<uint32_t>(generation)) {
+      continue;
+    }
+    RetainPtr<const CPDF_Stream> stream =
+        ToStream(annot->GetDirectObjectFor("INKB_Gloss"));
+    if (!stream) {
+      return nullptr;
+    }
+    std::optional<DataVector<uint8_t>> data = inkbar::report::DecodeWhole(
+        stream.Get(), inkbar::report::kMaxSavedDataBytes);
+    if (!data.has_value()) {
+      return nullptr;
+    }
+    uint8_t* copy =
+        static_cast<uint8_t*>(malloc(std::max<size_t>(data->size(), 1)));
+    if (!copy) {
+      return nullptr;
+    }
+    if (!data->empty()) {
+      memcpy(copy, data->data(), data->size());
+    }
+    *out_size = static_cast<int>(data->size());
+    return copy;
+  }
+  return nullptr;
 }
 
 char* INK_Struct_Order(FPDF_DOCUMENT doc, int page_index) {

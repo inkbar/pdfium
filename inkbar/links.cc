@@ -489,6 +489,16 @@ char* Copy(const std::string& text) {
 
 }  // namespace
 
+namespace inkbar::links {
+
+void AppendLocalDest(std::string* out,
+                     CPDF_Document* doc,
+                     const CPDF_Object* dest) {
+  AppendDest(out, doc, dest, Where::kLocal);
+}
+
+}  // namespace inkbar::links
+
 extern "C" {
 
 char* INK_Links_Page(FPDF_DOCUMENT doc, int page_index) {

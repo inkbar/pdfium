@@ -10,6 +10,8 @@
 #ifndef INKBAR_ANNOTS_H_
 #define INKBAR_ANNOTS_H_
 
+#include <stdint.h>
+
 #include "public/fpdfview.h"
 
 #ifdef __cplusplus
@@ -37,8 +39,9 @@ extern "C" {
 // not finite is null. A reference is [number, generation], the generation
 // that of the object the file holds under the number, 0 when none.
 
-// Reads /Annots from the page dictionary without parsing the page's content,
-// so it loads no font.
+// Reads /Annots from the page dictionary without parsing the page's content.
+// It parses only a free text's appearance stream, which may load the fonts
+// that stream uses.
 // { "tabs": "S", "annots": [ {
 //     "index": 0, "subtype": "Text", "objectNumber": 12, "generation": 0,
 //     "rect": [l, b, r, t] | null, "rectOk": true, "flags": 4,
@@ -52,6 +55,11 @@ extern "C" {
 //     "borderStyle": { "width": 1, "style": "D", "dash": [3, 2] },
 //     "border": [0, 0, 1], "borderDash": [4, 2],
 //     "da": Text, "q": 1, "pmd": true, "parent": [9, 0],
+//     "savedData": true, "popup": true, "popupRef": [14, 0],
+//     "overlayText": Text, "callout": [x1, y1, x2, y2, x3, y3],
+//     "fringe": [l, t, r, b], "lineEnding": "OpenArrow",
+//     "defaultAppearanceFont": "Helvetica",
+//     "appearanceText": { "fontSize": 12, "color": [0.5] },
 //     "truncated": true } ],
 //   "truncated": false }
 // Each entry takes from the report's 16 MB as it is written (keys charged
@@ -82,7 +90,51 @@ extern "C" {
 // annotation's own, not inherited. "pmd" is true when /PMD is present.
 // "parent" is /Parent when it is a reference. "tabs" is the page's /Tabs, a
 // name, or null.
+// "savedData" is true when /INKB_Gloss is a stream (INK_Annot_SavedData reads
+// it). "popup" is true when the dictionary has the key /Popup, whatever it
+// holds, null included; "popupRef" is /Popup when it is a reference.
+// "overlayText" is /OverlayText, a text string. "callout" is /CL and "fringe"
+// /RD, arrays of numbers as written, any length (null for an entry that is
+// not a number). "lineEnding" is /LE when it is a single name ("lineEndings"
+// when it is an array). "defaultAppearanceFont" is the /BaseFont name of the
+// font the annotation's own /DA names in its first Tf, found as PDFium's
+// CPDF_DefaultAppearance reads /DA: the font's entry in the annotation's own
+// /DR /Font, else in /AcroForm /DR /Font, each step a dictionary and
+// /BaseFont a name; absent when neither has it.
+// "appearanceText" is given for a /FreeText with a normal appearance stream
+// (/AP /N, or its state under /AS) that shows text: the first text object
+// PDFium parses from it, in content order, the forms it paints included,
+// depth first. The stream is parsed with the page's /Resources as the
+// fallback, as it is drawn. "fontSize" is the Tf size times the vertical
+// scale (the length of the transformed unit y vector) of the text object's
+// matrix, which holds /Tm, the CTM and the form's /Matrix, and of the
+// matrices of the forms above it. "color" is the fill colour in force there,
+// its components as set (1, 3 or 4), given only for a gray, RGB or CMYK space
+// (device, calibrated or ICC based). A key is absent when the stream gives no
+// answer (a size that is not finite, a colour in any other space); the
+// object is absent when the stream shows no text. Each stream is parsed once
+// a report.
 char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index);
+
+// The saved data of an annotation Inkbar wrote: its /INKB_Gloss stream,
+// decoded, when that is a stream of at most 8 MB (8,388,608 bytes) decoded.
+// |object_number| and |generation| must name an entry of the page's /Annots
+// written as a reference, the generation that of the object the file holds,
+// as "objectNumber" and "generation" give them. Returns a malloc'd buffer
+// freed with INK_Json_Free and sets |*out_size| to its length; returns NULL
+// and leaves |*out_size| as it was when there is no such annotation or page,
+// |out_size| is NULL, the entry is not a stream, it cannot be decoded or it
+// is larger. A stream with no filter gives its stored bytes; one FlateDecode
+// is inflated to the end of its zlib stream, and a PNG predictor
+// /DecodeParms asks for is undone; any other filter, a chain of filters and a
+// TIFF predictor cannot be decoded. Inflating stops at 8 MB and never holds
+// more. In an encrypted file the stream is decrypted first. The bytes are
+// not checked as text. Never writes to the document.
+uint8_t* INK_Annot_SavedData(FPDF_DOCUMENT doc,
+                             int page_index,
+                             int object_number,
+                             int generation,
+                             int* out_size);
 
 // { "order": [12, 15, 13], "truncated": false }
 // The object numbers of page |page_index|'s annotations in the order the

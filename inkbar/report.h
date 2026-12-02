@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,6 +24,7 @@
 
 class CPDF_Array;
 class CPDF_Dictionary;
+class CPDF_Document;
 class CPDF_Number;
 class CPDF_Object;
 class CPDF_Stream;
@@ -296,6 +298,26 @@ size_t AppendScripts(std::string* out,
 
 // A malloc'd copy of |text| with its NUL, freed with INK_Json_Free.
 char* Copy(const std::string& text);
+
+// The most bytes one annotation's saved data decodes to.
+constexpr size_t kMaxSavedDataBytes = 8 * 1024 * 1024;
+
+// |stream|'s data, decoded whole, when that is at most |limit| bytes: its
+// stored bytes when it has no filter, or its one FlateDecode inflated with
+// zlib to the end of the zlib stream, then a PNG predictor undone when
+// /DecodeParms asks for one. nullopt for any other filter, a chain of
+// filters, a TIFF predictor, /DecodeParms PDFium refuses, data zlib cannot
+// inflate to its end, and data longer than |limit|. Inflating stops at
+// |limit| and holds no more than that.
+std::optional<DataVector<uint8_t>> DecodeWhole(const CPDF_Stream* stream,
+                                               size_t limit);
+
+// The /BaseFont name of the font |resource| in |dict|'s own /DR /Font, else
+// in the document's /AcroForm /DR /Font; each step must be a dictionary and
+// /BaseFont a name. nullopt when neither has it.
+std::optional<ByteString> BaseFontFor(const CPDF_Document* doc,
+                                      const CPDF_Dictionary* dict,
+                                      const ByteString& resource);
 
 }  // namespace inkbar::report
 

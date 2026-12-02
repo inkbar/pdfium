@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -24,6 +25,7 @@
 #include "core/fpdfapi/parser/cpdf_parser.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_security_handler.h"
+#include "core/fpdfdoc/cpdf_defaultappearance.h"
 #include "core/fpdfdoc/cpdf_formcontrol.h"
 #include "core/fpdfdoc/cpdf_formfield.h"
 #include "core/fpdfdoc/cpdf_interactiveform.h"
@@ -32,6 +34,7 @@
 #include "fpdfsdk/cpdfsdk_helpers.h"
 #include "fpdfsdk/epdf_form_helpers.h"
 #include "inkbar/json.h"
+#include "inkbar/links.h"
 #include "inkbar/report.h"
 
 namespace {
@@ -440,19 +443,118 @@ void AppendHexBytes(std::string* out,
   AppendHex(out, bytes.First(keep));
 }
 
-// The widget's own /A, its first action only.
-void AppendAction(std::string* out,
-                  const CPDF_Dictionary* widget,
-                  Budget* budget,
-                  bool* cut) {
-  RetainPtr<const CPDF_Object> a = EntryFor(widget, "A");
-  const CPDF_Dictionary* action = a ? a->AsDictionary() : nullptr;
-  if (!action) {
+// ,"fields":[...],"refs":[...] of a /Fields array: an entry written as a
+// reference is in "refs", whatever it refers to; one written as a string is
+// in "fields"; any other is left out. Each entry is charged kItemCost.
+void AppendFieldList(std::string* out,
+                     const CPDF_Dictionary* dict,
+                     Budget* budget,
+                     bool* cut) {
+  RetainPtr<const CPDF_Object> fields_object = EntryFor(dict, "Fields");
+  const CPDF_Array* fields = fields_object ? fields_object->AsArray() : nullptr;
+  std::string names = "[";
+  std::string refs = "[";
+  for (size_t i = 0; fields && i < fields->size(); ++i) {
+    if (!budget->Take(kItemCost)) {
+      *cut = true;
+      break;
+    }
+    RetainPtr<const CPDF_Object> entry = fields->GetObjectAt(i);
+    if (entry && entry->IsReference()) {
+      if (refs.size() > 1) {
+        refs.push_back(',');
+      }
+      AppendRef(&refs, entry.Get());
+      continue;
+    }
+    RetainPtr<const CPDF_Object> value = entry ? entry->GetDirect() : nullptr;
+    if (value && value->IsString()) {
+      if (names.size() > 1) {
+        names.push_back(',');
+      }
+      AppendFileText(&names, value->GetString(), kMaxTextBytes, budget, cut);
+    }
+  }
+  names.push_back(']');
+  refs.push_back(']');
+  AppendNextKey(out, "fields");
+  out->append(names);
+  AppendNextKey(out, "refs");
+  out->append(refs);
+}
+
+// ,"destination": Dest, as INK_Links_Page writes a destination of this file,
+// a named one's bytes cut at kMaxTextBytes / 2; written whole, or null when
+// |budget| cannot take it.
+void AppendDestination(std::string* out,
+                       CPDF_Document* doc,
+                       const CPDF_Object* dest,
+                       Budget* budget,
+                       bool* cut) {
+  AppendNextKey(out, "destination");
+  if (dest->IsString() || dest->IsName()) {
+    out->append("{\"nameHex\":");
+    AppendHexBytes(out, dest->GetString(), budget, cut);
+    out->push_back('}');
     return;
   }
-  const ByteString s = action->GetNameFor("S");
-  AppendNextKey(out, "action");
+  std::string written;
+  inkbar::links::AppendLocalDest(&written, doc, dest);
+  if (!budget->Take(written.size())) {
+    *cut = true;
+    out->append("null");
+    return;
+  }
+  out->append(written);
+}
+
+// ,"submit":{ "fileKind", "file", "specFile", "specUnicodeFile", "fields",
+// "refs", "flags" } of a SubmitForm action. "fileKind" is absent when /F is.
+void AppendSubmit(std::string* out,
+                  const CPDF_Dictionary* action,
+                  Budget* budget,
+                  bool* cut) {
+  // The keys, as the entry's kItemCost covers an entry.
+  if (!budget->Take(4 * kItemCost)) {
+    *cut = true;
+  }
+  std::string body;
+  RetainPtr<const CPDF_Object> file = EntryFor(action, "F");
+  if (file) {
+    const CPDF_Dictionary* spec = file->AsDictionary();
+    AppendNextKey(&body, "fileKind");
+    body.append(file->IsString() ? "\"string\""
+                : spec           ? "\"spec\""
+                                 : "\"other\"");
+    if (file->IsString()) {
+      AppendNextKey(&body, "file");
+      AppendFileText(&body, file->GetString(), kMaxTextBytes, budget, cut);
+    }
+    for (const auto& [key, name] : {std::pair{"F", "specFile"},
+                                    std::pair{"UF", "specUnicodeFile"}}) {
+      RetainPtr<const CPDF_Object> entry = EntryFor(spec, key);
+      if (entry && entry->IsString()) {
+        AppendNextKey(&body, name);
+        AppendFileText(&body, entry->GetString(), kMaxTextBytes, budget, cut);
+      }
+    }
+  }
+  AppendFieldList(&body, action, budget, cut);
+  AppendNextKey(&body, "flags");
+  body.append(std::to_string(action->GetIntegerFor("Flags")));
+  AppendNextKey(out, "submit");
   out->push_back('{');
+  out->append(body, 1, std::string::npos);
+  out->push_back('}');
+}
+
+// "s" and what the action of that kind holds, as keys of an action's object.
+void AppendActionKeys(std::string* out,
+                      CPDF_Document* doc,
+                      const CPDF_Dictionary* action,
+                      Budget* budget,
+                      bool* cut) {
+  const ByteString s = action->GetNameFor("S");
   AppendKey(out, "s");
   AppendFileName(out, s, budget, cut);
   if (s == "URI") {
@@ -491,42 +593,209 @@ void AppendAction(std::string* out,
     AppendFileName(out, name && name->IsName() ? name->GetString() : ByteString(),
                    budget, cut);
   } else if (s == "ResetForm") {
-    RetainPtr<const CPDF_Object> fields_object = EntryFor(action, "Fields");
-    const CPDF_Array* fields =
-        fields_object ? fields_object->AsArray() : nullptr;
-    std::string names = "[";
-    std::string refs = "[";
-    for (size_t i = 0; fields && i < fields->size(); ++i) {
-      if (!budget->Take(kItemCost)) {
-        *cut = true;
-        break;
-      }
-      RetainPtr<const CPDF_Object> entry = fields->GetObjectAt(i);
-      if (entry && entry->IsReference()) {
-        if (refs.size() > 1) {
-          refs.push_back(',');
-        }
-        AppendRef(&refs, entry.Get());
-        continue;
-      }
-      RetainPtr<const CPDF_Object> value = entry ? entry->GetDirect() : nullptr;
-      if (value && value->IsString()) {
-        if (names.size() > 1) {
-          names.push_back(',');
-        }
-        AppendFileText(&names, value->GetString(), kMaxTextBytes, budget, cut);
-      }
-    }
-    names.push_back(']');
-    refs.push_back(']');
-    AppendNextKey(out, "fields");
-    out->append(names);
-    AppendNextKey(out, "refs");
-    out->append(refs);
+    AppendFieldList(out, action, budget, cut);
     AppendNextKey(out, "flags");
     out->append(std::to_string(action->GetIntegerFor("Flags")));
+  } else if (s == "GoTo") {
+    if (RetainPtr<const CPDF_Object> d = EntryFor(action, "D")) {
+      AppendDestination(out, doc, d.Get(), budget, cut);
+    }
+  } else if (s == "SubmitForm") {
+    AppendSubmit(out, action, budget, cut);
   }
+}
+
+// ,"next":[...]: the actions of |action|'s /Next chain, depth first (an
+// action, then its own /Next, then the next entry of the array that held
+// it), each dictionary once, |action| included, and at most kMaxChain of
+// them, each written as AppendActionKeys writes one. Absent when the chain
+// holds no action. Each action is charged kEntryCost; an array is read at
+// most kMaxChain + 1 entries far.
+void AppendNextActions(std::string* out,
+                       CPDF_Document* doc,
+                       const CPDF_Dictionary* action,
+                       Budget* budget,
+                       bool* cut) {
+  std::set<const CPDF_Object*> seen = {action};
+  // The objects still to visit, the next one last.
+  std::vector<RetainPtr<const CPDF_Object>> stack;
+  const auto push_next = [&](const CPDF_Dictionary* from) {
+    RetainPtr<const CPDF_Object> next = EntryFor(from, "Next");
+    if (!next) {
+      return;
+    }
+    const CPDF_Array* array = next->AsArray();
+    if (!array) {
+      stack.push_back(std::move(next));
+      return;
+    }
+    if (!seen.insert(array).second) {
+      return;
+    }
+    const size_t read = std::min(array->size(), inkbar::report::kMaxChain + 1);
+    if (read < array->size()) {
+      *cut = true;
+    }
+    for (size_t i = read; i > 0; --i) {
+      RetainPtr<const CPDF_Object> entry = array->GetDirectObjectAt(i - 1);
+      if (entry) {
+        stack.push_back(std::move(entry));
+      }
+    }
+  };
+  push_next(action);
+  std::string list;
+  size_t written = 0;
+  while (!stack.empty()) {
+    RetainPtr<const CPDF_Object> object = std::move(stack.back());
+    stack.pop_back();
+    const CPDF_Dictionary* dict = object->AsDictionary();
+    if (!dict || !seen.insert(dict).second) {
+      continue;
+    }
+    if (written == inkbar::report::kMaxChain || !budget->Take(kEntryCost)) {
+      *cut = true;
+      break;
+    }
+    if (written > 0) {
+      list.push_back(',');
+    }
+    list.push_back('{');
+    AppendActionKeys(&list, doc, dict, budget, cut);
+    list.push_back('}');
+    ++written;
+    push_next(dict);
+  }
+  if (written > 0) {
+    AppendNextKey(out, "next");
+    out->push_back('[');
+    out->append(list);
+    out->push_back(']');
+  }
+}
+
+// The widget's own /A when it is a dictionary, with the actions of its /Next
+// chain; else its /Dest, when it has one.
+void AppendAction(std::string* out,
+                  CPDF_Document* doc,
+                  const CPDF_Dictionary* widget,
+                  Budget* budget,
+                  bool* cut) {
+  RetainPtr<const CPDF_Object> a = EntryFor(widget, "A");
+  const CPDF_Dictionary* action = a ? a->AsDictionary() : nullptr;
+  if (!action) {
+    if (RetainPtr<const CPDF_Object> dest = EntryFor(widget, "Dest")) {
+      AppendDestination(out, doc, dest.Get(), budget, cut);
+    }
+    return;
+  }
+  AppendNextKey(out, "action");
+  out->push_back('{');
+  AppendActionKeys(out, doc, action, budget, cut);
+  AppendNextActions(out, doc, action, budget, cut);
   out->push_back('}');
+}
+
+// ,"action": /Action when it is a name, and the "fields" and "refs" of its
+// /Fields, of a /Lock or a /TransformParams dictionary.
+void AppendLockKeys(std::string* out,
+                    const CPDF_Dictionary* lock,
+                    Budget* budget,
+                    bool* cut) {
+  RetainPtr<const CPDF_Object> action = EntryFor(lock, "Action");
+  if (action && action->IsName()) {
+    AppendNextKey(out, "action");
+    AppendFileName(out, action->GetString(), budget, cut);
+  }
+  AppendFieldList(out, lock, budget, cut);
+}
+
+// { "action", "fields", "refs" } of a /Lock dictionary.
+void AppendLock(std::string* out,
+                const CPDF_Dictionary* lock,
+                Budget* budget,
+                bool* cut) {
+  std::string body;
+  AppendLockKeys(&body, lock, budget, cut);
+  out->push_back('{');
+  out->append(body, 1, std::string::npos);
+  out->push_back('}');
+}
+
+// { "references": [ { "method", "action", "fields", "refs", "p" } ] } of a
+// signature dictionary: one entry for each entry of /Reference that is a
+// dictionary whose /TransformParams is a dictionary, in order. "method" is
+// /TransformMethod when it is a name, "action", "fields" and "refs" are
+// /TransformParams' as AppendLockKeys writes them, and "p" is its /P when it
+// is a number. Each entry is charged kEntryCost.
+void AppendReferences(std::string* out,
+                      const CPDF_Dictionary* signature,
+                      Budget* budget,
+                      bool* cut) {
+  out->append("{\"references\":[");
+  RetainPtr<const CPDF_Object> references = EntryFor(signature, "Reference");
+  const CPDF_Array* array = references ? references->AsArray() : nullptr;
+  bool first = true;
+  for (size_t i = 0; array && i < array->size(); ++i) {
+    RetainPtr<const CPDF_Dictionary> reference =
+        ToDictionary(array->GetDirectObjectAt(i));
+    RetainPtr<const CPDF_Object> params_object =
+        reference ? EntryFor(reference.Get(), "TransformParams") : nullptr;
+    const CPDF_Dictionary* params =
+        params_object ? params_object->AsDictionary() : nullptr;
+    if (!params) {
+      continue;
+    }
+    if (!budget->Take(kEntryCost)) {
+      *cut = true;
+      break;
+    }
+    std::string body;
+    RetainPtr<const CPDF_Object> method =
+        EntryFor(reference.Get(), "TransformMethod");
+    if (method && method->IsName()) {
+      AppendNextKey(&body, "method");
+      AppendFileName(&body, method->GetString(), budget, cut);
+    }
+    AppendLockKeys(&body, params, budget, cut);
+    if (const CPDF_Number* p = ToNumber(EntryFor(params, "P").Get())) {
+      AppendNextKey(&body, "p");
+      AppendNumber(&body, p);
+    }
+    if (!first) {
+      out->push_back(',');
+    }
+    first = false;
+    out->push_back('{');
+    out->append(body, 1, std::string::npos);
+    out->push_back('}');
+  }
+  out->append("]}");
+}
+
+// ,"defaultAppearanceFont": the /BaseFont of the font the widget's /DA names
+// in its first Tf, /DA read as CPDF_DefaultAppearance reads it (along
+// /Parent, then /AcroForm's), through the widget's own /DR, then
+// /AcroForm's.
+void AppendWidgetFont(std::string* out,
+                      CPDF_Document* doc,
+                      const CPDF_Dictionary* widget,
+                      Budget* budget,
+                      bool* cut) {
+  const CPDF_Dictionary* root = doc->GetRoot();
+  RetainPtr<const CPDF_Dictionary> acro_form =
+      root ? ToDictionary(root->GetDirectObjectFor("AcroForm")) : nullptr;
+  std::optional<CPDF_DefaultAppearance::FontNameAndSize> font =
+      CPDF_DefaultAppearance(widget, acro_form.Get()).GetFont();
+  if (!font.has_value() || font->name.IsEmpty()) {
+    return;
+  }
+  std::optional<ByteString> base =
+      inkbar::report::BaseFontFor(doc, widget, font->name);
+  if (base.has_value()) {
+    AppendNextKey(out, "defaultAppearanceFont");
+    AppendFileName(out, base.value(), budget, cut);
+  }
 }
 
 // An array's text strings as Text, its names as { "name": "<name>" }, each
@@ -693,6 +962,7 @@ void AppendIndices(std::string* out,
 
 // Returns whether it cut anything.
 bool AppendWidget(std::string* out,
+                  CPDF_Document* doc,
                   const CPDF_FormControl* control,
                   const CPDF_Dictionary* field_dict,
                   bool toggle,
@@ -753,8 +1023,22 @@ bool AppendWidget(std::string* out,
     AppendNextKey(out, "pmd");
     out->append("true");
   }
+  if (CPDF_FormField::GetFieldAttrForDict(widget, "PMD")) {
+    AppendNextKey(out, "paperMetadataInherited");
+    out->append("true");
+  }
+  for (const auto& [key, name] : {std::pair{"V", "valueName"},
+                                  std::pair{"DV", "defaultValueName"}}) {
+    RetainPtr<const CPDF_Object> value =
+        CPDF_FormField::GetFieldAttrForDict(widget, key);
+    if (value && value->IsName()) {
+      AppendNextKey(out, name);
+      AppendFileName(out, value->GetString(), budget, &cut);
+    }
+  }
+  AppendWidgetFont(out, doc, widget, budget, &cut);
   AppendWidgetScripts(out, widget, reader, &cut);
-  AppendAction(out, widget, budget, &cut);
+  AppendAction(out, doc, widget, budget, &cut);
   if (cut) {
     AppendNextKey(out, "truncated");
     out->append("true");
@@ -766,6 +1050,7 @@ bool AppendWidget(std::string* out,
 // Writes as much of the field as |budget| allows, and says "truncated" when
 // it cut anything; returns whether it did.
 bool AppendField(std::string* out,
+                 CPDF_Document* doc,
                  CPDF_FormField* field,
                  bool recovered,
                  const Places& places,
@@ -853,6 +1138,20 @@ bool AppendField(std::string* out,
       AppendTexts(out, opt->AsArray(), budget, &cut);
     }
   }
+  // A certificate signature's references, and the field's own /Lock.
+  RetainPtr<const CPDF_Object> ft =
+      CPDF_FormField::GetFieldAttrForDict(dict, "FT");
+  RetainPtr<const CPDF_Object> signature = EntryFor(dict, "V");
+  if (ft && ft->IsName() && ft->GetString() == "Sig" && signature &&
+      signature->IsDictionary()) {
+    AppendNextKey(out, "signature");
+    AppendReferences(out, signature->AsDictionary(), budget, &cut);
+  }
+  RetainPtr<const CPDF_Object> lock = EntryFor(dict, "Lock");
+  if (lock && lock->IsDictionary()) {
+    AppendNextKey(out, "lock");
+    AppendLock(out, lock->AsDictionary(), budget, &cut);
+  }
   const auto walked = walk.index.find(dict);
   if (walked != walk.index.end()) {
     AppendNextKey(out, "walkIndex");
@@ -877,7 +1176,8 @@ bool AppendField(std::string* out,
     }
     first = false;
     // A field with a cut widget is cut too.
-    if (AppendWidget(out, control, dict, toggle, choice, places, reader)) {
+    if (AppendWidget(out, doc, control, dict, toggle, choice, places,
+                     reader)) {
       cut = true;
     }
   }
@@ -1106,6 +1406,15 @@ char* INK_Form(FPDF_DOCUMENT doc) {
     AppendNextKey(&out, "q");
     AppendNumber(&out, q);
   }
+  // /Perms /DocMDP, a signature dictionary.
+  RetainPtr<const CPDF_Object> perms = EntryFor(root, "Perms");
+  RetainPtr<const CPDF_Object> doc_mdp =
+      perms && perms->IsDictionary() ? EntryFor(perms->AsDictionary(), "DocMDP")
+                                     : nullptr;
+  if (doc_mdp && doc_mdp->IsDictionary()) {
+    AppendNextKey(&out, "docMdp");
+    AppendReferences(&out, doc_mdp->AsDictionary(), &budget, &truncated);
+  }
 
   const FieldTree tree = WalkFieldTree(
       acro_form ? acro_form->GetArrayFor("Fields").Get() : nullptr);
@@ -1151,7 +1460,7 @@ char* INK_Form(FPDF_DOCUMENT doc) {
       }
       const CPDF_Dictionary* dict = field->GetFieldDict().Get();
       // A cut field cuts the report.
-      if (AppendField(&out, field, !declared.count(dict), places, walk,
+      if (AppendField(&out, pdf, field, !declared.count(dict), places, walk,
                       &reader)) {
         truncated = true;
       }

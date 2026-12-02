@@ -12,7 +12,7 @@ assert.ok(pdfPath, 'usage: node inkbar/smoke.mjs <one-page.pdf>')
 
 const exportsUrl = new URL('./out/exports.txt', import.meta.url)
 const names = readFileSync(fileURLToPath(exportsUrl), 'utf8').split('\n').filter(Boolean)
-assert.equal(names.length, 112)
+assert.equal(names.length, 113)
 
 const m = await createModule()
 for (const name of names) {
@@ -5483,6 +5483,315 @@ function scriptReports(pdf, within, what) {
     assert.deepEqual(failures, [], failures.join('\n'))
     assert.equal(form.truncated, false)
     assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), unread), 'a report changed what a save writes')
+  })
+}
+
+// INK_Annot_SavedData and the facts the annotation and form reports give for
+// saved data, pop-ups, callouts, fonts, the text an appearance draws, form
+// actions, locks and signatures.
+
+// The saved data of the annotation |number| |generation| on page |page|, or
+// null for NULL.
+function savedData(doc, page, number, generation) {
+  const size = m._malloc(4)
+  m.setValue(size, -1, 'i32')
+  const ptr = m._INK_Annot_SavedData(doc, page, number, generation, size)
+  const length = m.getValue(size, 'i32')
+  m._free(size)
+  if (!ptr) {
+    assert.equal(length, -1, 'a NULL result set the size')
+    return null
+  }
+  const bytes = Buffer.from(m.HEAPU8.slice(ptr, ptr + length))
+  m._INK_Json_Free(ptr)
+  return bytes
+}
+
+function withPdfPassword(pdf, password, fn) {
+  const buf = heapBytes(pdf)
+  const doc = withStrings([password], (pw) => m._FPDF_LoadMemDocument64(buf, pdf.length, pw))
+  assert.notEqual(doc, 0, `load failed with the password, error ${m._FPDF_GetLastError()}`)
+  try {
+    return fn(doc)
+  } finally {
+    m._FPDF_CloseDocument(doc)
+    m._free(buf)
+  }
+}
+
+// The id of every annotation's saved data, by page, checking that reading
+// them all leaves what a save writes as it was. A full save of an AES
+// encrypted file writes fresh random IVs each time, so for |encrypted| only
+// the incremental save, which writes nothing new, is compared.
+function savedIds(doc, encrypted = false) {
+  const before = [encrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+  const ids = []
+  const pages = m._FPDF_GetPageCount(doc)
+  for (let page = 0; page < pages; page++) {
+    for (const annot of takeJson(m._INK_Annots_Page(doc, page)).annots) {
+      if (!annot.savedData) continue
+      const data = savedData(doc, page, annot.objectNumber, annot.generation)
+      assert.ok(data, `no saved data for ${annot.objectNumber} on page ${page}`)
+      const json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data))
+      // Gloss: { "v": 1, "annotation": { "id": ..., ... } }.
+      assert.equal(typeof json.annotation?.id, 'string', `saved data without an id: ${data.subarray(0, 80)}`)
+      ids.push(json.annotation.id)
+    }
+  }
+  if (!encrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), 'reading saved data changed what a save writes')
+  assert.ok(sameSave(saveWith(doc, 1), before[1]), 'reading saved data changed what an incremental save writes')
+  return ids.sort()
+}
+
+{
+  // saved-annotations.pdf and saved-encrypted.pdf (AES, user password
+  // "inkbar"), from the monorepo's fixtures: each annotation Inkbar wrote
+  // gives back its saved data, in the encrypted file too. The two files share
+  // no annotation, so each is held to the ids its fixture lists.
+  const plain = readFileSync(new URL('./testdata/saved-annotations.pdf', import.meta.url))
+  const encrypted = readFileSync(new URL('./testdata/saved-encrypted.pdf', import.meta.url))
+  const plainIds = withPdf(plain, savedIds)
+  const encryptedIds = withPdfPassword(encrypted, 'inkbar', (doc) => savedIds(doc, true))
+  assert.deepEqual(plainIds, Array.from({ length: 18 }, (_, i) => `saved-${i + 1}`).sort())
+  assert.deepEqual(encryptedIds, ['encrypted-1', 'encrypted-2'])
+  assert.deepEqual(plainIds.filter((id) => encryptedIds.includes(id)), encryptedIds.filter((id) => plainIds.includes(id)))
+  // Without the password nothing opens, so nothing is read.
+  const buf = heapBytes(encrypted)
+  assert.equal(m._FPDF_LoadMemDocument64(buf, encrypted.length, 0), 0)
+  m._free(buf)
+}
+
+{
+  // standard-callout.pdf and its AES-256 twin with an empty user password:
+  // the callout's /CL, /RD, /LE and what its appearance draws read the same.
+  const calloutOf = (doc) => takeJson(m._INK_Annots_Page(doc, 0)).annots.find((a) => a.subtype === 'FreeText')
+  const plain = withPdf(readFileSync(new URL('./testdata/standard-callout.pdf', import.meta.url)), calloutOf)
+  const encrypted = withPdf(readFileSync(new URL('./testdata/callout-encrypted.pdf', import.meta.url)), calloutOf)
+  assert.ok([4, 6].includes(plain.callout?.length) && plain.callout.every(Number.isFinite), JSON.stringify(plain.callout))
+  assert.equal(plain.lineEnding, 'OpenArrow')
+  assert.equal(plain.fringe?.length, 4)
+  assert.ok(plain.appearanceText, 'the callout appearance shows no text')
+  for (const key of ['callout', 'fringe', 'lineEnding', 'defaultAppearanceFont', 'appearanceText', 'da', 'popup', 'savedData']) {
+    assert.deepEqual(encrypted[key], plain[key], `${key} differs in the encrypted twin`)
+  }
+}
+
+{
+  // /INKB_Gloss that is not what Inkbar writes: a string, a dictionary, a
+  // stream with a filter PDFium does not know, a Flate stream of 9 MB of
+  // zeros and one that is not Flate data all give NULL; 8 MB exactly is read,
+  // as are a Flate stream and a plain one. Object 21 is not in /Annots.
+  const MB = 1024 * 1024
+  const square = (gloss) => `<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] /INKB_Gloss ${gloss} >>`
+  const pdf = onePagePdf(
+    '',
+    { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R]' },
+    [
+      square('(text)'),
+      square('14 0 R'),
+      square('15 0 R'),
+      square('16 0 R'),
+      square('17 0 R'),
+      square('18 0 R'),
+      square('19 0 R'),
+      square('20 0 R'),
+      '<< /A 1 >>',
+      streamObject('/Filter /NoSuchDecode', '{"id":"x"}', true),
+      streamObject('', Buffer.alloc(9 * MB)),
+      streamObject('', '{"id":"flate"}'),
+      streamObject('', '{"id":"plain"}', true),
+      streamObject('', Buffer.alloc(8 * MB)),
+      '<< /Length 5 /Filter /FlateDecode >>\nstream\nxxxxx\nendstream',
+      square('17 0 R'),
+    ],
+  )
+  withPdf(pdf, (doc) => {
+    const before = saveWith(doc, NO_INCREMENTAL)
+    const { annots } = takeJson(m._INK_Annots_Page(doc, 0))
+    assert.deepEqual(
+      annots.map((a) => [a.objectNumber, a.savedData === true]),
+      [[6, false], [7, false], [8, true], [9, true], [10, true], [11, true], [12, true], [13, true]],
+    )
+    for (const number of [6, 7, 8, 9, 13]) assert.equal(savedData(doc, 0, number, 0), null, `object ${number}`)
+    assert.equal(savedData(doc, 0, 10, 0).toString(), '{"id":"flate"}')
+    assert.equal(savedData(doc, 0, 11, 0).toString(), '{"id":"plain"}')
+    const full = savedData(doc, 0, 12, 0)
+    assert.equal(full.length, 8 * MB)
+    assert.ok(full.every((b) => b === 0))
+    assert.equal(savedData(doc, 0, 21, 0), null, 'not in /Annots')
+    assert.equal(savedData(doc, 0, 10, 1), null, 'another generation')
+    assert.equal(savedData(doc, 1, 10, 0), null, 'no page 1')
+    assert.equal(savedData(doc, -1, 10, 0), null, 'page -1')
+    assert.equal(savedData(0, 0, 10, 0), null, 'no document')
+    // The document is still read and saved as before.
+    assert.equal(takeJson(m._INK_Annots_Page(doc, 0)).annots.length, 8)
+    assert.equal(savedData(doc, 0, 10, 0).toString(), '{"id":"flate"}')
+    assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before), 'reading saved data changed what a save writes')
+  })
+}
+
+{
+  // Free text: what the appearance draws (none for a stream that shows no
+  // text, a size of 1 under a text matrix of 12, a grey fill, a CMYK fill in a
+  // form painted under a scale, a font found only in the page's resources),
+  // /CL, /RD, /LE as one name, the font /DA names through /DR, /Popup in any
+  // form and a Redact's /OverlayText.
+  const font = '/Resources << /Font << /F1 5 0 R >> >>'
+  const appearance = (content, resources = font) => streamObject(`/Type /XObject /Subtype /Form /BBox [0 0 100 50] ${resources}`, content)
+  const freeText = (extra) => `<< /Type /Annot /Subtype /FreeText /Rect [0 0 100 50] ${extra} >>`
+  const pdf = onePagePdf(
+    '',
+    {
+      page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R]',
+      catalog: '/AcroForm << /Fields [] /DR << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>',
+    },
+    [
+      freeText('/AP << /N 13 0 R >> /DA (/Nope 9 Tf 0 g) /Popup 12 0 R'),
+      freeText('/AP << /N 14 0 R >> /CL [10 20 30 40 50 (x)] /RD [1 2 3 4] /LE /OpenArrow /Popup null'),
+      freeText('/AP << /N 15 0 R >> /LE [/None /OpenArrow] /DA (/F2 9 Tf 0 g) /DR << /Font << /F2 << /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >> >> >>'),
+      freeText('/AP << /N 16 0 R >> /DA (/Helv 9 Tf)'),
+      freeText('/AP << /N 18 0 R >>'),
+      '<< /Type /Annot /Subtype /Redact /Rect [0 0 10 10] /OverlayText (Hi) /AP << /N 14 0 R >> >>',
+      '<< /Type /Annot /Subtype /Popup /Rect [0 0 10 10] /Parent 6 0 R >>',
+      appearance('0 0 1 rg 0 0 100 50 re f'),
+      appearance('BT /F1 1 Tf 12 0 0 12 0 0 Tm (A) Tj ET'),
+      appearance('0.5 g BT /F1 10 Tf 5 5 Td (A) Tj ET'),
+      appearance('1 0 0 rg q 1 0 0 1.5 0 0 cm /Fm0 Do Q', '/Resources << /XObject << /Fm0 17 0 R >> >>'),
+      streamObject(`/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Matrix [2 0 0 2 0 0] ${font}`, '0 1 0 0 k BT /F1 5 Tf (A) Tj ET'),
+      appearance('0 0 1 RG BT /F1 7 Tf (A) Tj ET', ''),
+    ],
+  )
+  withPdf(pdf, (doc) => {
+    const before = [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    const { annots, truncated } = takeJson(m._INK_Annots_Page(doc, 0))
+    assert.equal(truncated, false)
+    const at = (number) => annots.find((a) => a.objectNumber === number)
+    assert.equal(at(6).appearanceText, undefined, 'a stream that shows no text')
+    assert.deepEqual(at(7).appearanceText, { fontSize: 12, color: [0] })
+    assert.deepEqual(at(8).appearanceText, { fontSize: 10, color: [0.5] })
+    assert.deepEqual(at(9).appearanceText, { fontSize: 15, color: [0, 1, 0, 0] })
+    assert.deepEqual(at(10).appearanceText, { fontSize: 7, color: [0] }, 'a font from the page\'s resources')
+    assert.equal(at(11).appearanceText, undefined, 'only a free text')
+    assert.deepEqual([at(7).callout, at(7).fringe, at(7).lineEnding], [[10, 20, 30, 40, 50, null], [1, 2, 3, 4], 'OpenArrow'])
+    assert.deepEqual([at(8).lineEnding, at(8).lineEndings], [undefined, ['None', 'OpenArrow']])
+    assert.deepEqual(
+      [6, 7, 8, 9].map((n) => at(n).defaultAppearanceFont),
+      [undefined, undefined, 'Courier-Bold', 'Helvetica'],
+    )
+    assert.deepEqual([at(6).popup, at(6).popupRef, at(7).popup, 'popupRef' in at(7), 'popup' in at(8)], [true, [12, 0], true, false, false])
+    assert.equal(at(11).overlayText, 'Hi')
+    assert.equal(at(12).savedData, undefined)
+    assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), 'the annotation report changed what a save writes')
+    assert.ok(sameSave(saveWith(doc, 1), before[1]), 'the annotation report changed what an incremental save writes')
+  })
+}
+
+{
+  // Form actions, locks and signatures: a /Next chain that loops, one 1,001
+  // deep, a submit whose file specification has no name, a submit by string
+  // and one by /UF in a chain, a GoTo to a page and one to a name the file
+  // lacks, a widget's /Dest, a signature with a FieldMDP reference and a
+  // /Lock with no /Fields, DocMDP, values and /PMD inherited from a parent,
+  // and the font /DA names through the widget's /DR or /AcroForm's.
+  const widget = (extra) => `<< /Type /Annot /Subtype /Widget /Rect [0 0 10 10] ${extra} >>`
+  const bodies = [
+    '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R 15 0 R 16 0 R] /DR << /Font << /Helv 4 0 R >> >> /DA (/Helv 0 Tf 0 g) >> /Perms << /DocMDP 30 0 R >> >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox ${letterBox} /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 14 0 R 13 0 R 15 0 R 16 0 R] >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    widget('/FT /Btn /Ff 65536 /T (loop) /A 20 0 R'),
+    widget('/FT /Btn /Ff 65536 /T (deep) /A 41 0 R'),
+    widget('/FT /Btn /Ff 65536 /T (sub1) /A << /S /SubmitForm /F << /Type /Filespec >> /Fields [(a) 8 0 R] /Flags 4 >>'),
+    widget('/FT /Btn /Ff 65536 /T (sub2) /A << /S /SubmitForm /F (http://x/s) /Next << /S /SubmitForm /F << /F (f.cgi) /UF <FEFF0075> >> >> >>'),
+    widget('/FT /Btn /Ff 65536 /T (goto) /A << /S /GoTo /D [3 0 R /Fit] /Next << /S /GoTo /D (nowhere) >> >>'),
+    widget('/FT /Btn /Ff 65536 /T (dest) /Dest [3 0 R /XYZ 0 0 0]'),
+    widget('/FT /Sig /T (sig) /V 31 0 R /Lock << /Type /SigFieldLock >>'),
+    '<< /FT /Btn /T (box) /V /Yes /DV /Off /PMD << >> /DA (/Helv 9 Tf 0 g) /Kids [14 0 R] >>',
+    widget('/FT /Tx /T (own) /DA (/F9 9 Tf) /DR << /Font << /F9 << /Type /Font /Subtype /Type1 /BaseFont /Courier >> >> >>'),
+    widget('/Parent 12 0 R'),
+    widget('/FT /Tx /T (zz) /DA (/Zz 9 Tf) /Lock << /Action /Include /Fields [(own) 13 0 R] >>'),
+    widget('/FT /Tx /T (formda)'),
+    '<< >>',
+    '<< >>',
+    '<< >>',
+    '<< /S /Named /N /Print /Next 21 0 R >>',
+    '<< /S /Named /N /NextPage /Next [22 0 R 20 0 R] >>',
+    '<< /S /URI /URI (http://a) /Next 21 0 R >>',
+    ...Array.from({ length: 7 }, () => '<< >>'),
+    '<< /Type /Sig /Reference [<< /TransformMethod /DocMDP /TransformParams << /P 1 >> >>] >>',
+    '<< /Type /Sig /Reference [<< /TransformMethod /FieldMDP /TransformParams << /Action /Include /Fields [(a) 7 0 R] /P 2 >> >> << /TransformMethod /DocMDP >> 5] >>',
+    ...Array.from({ length: 9 }, () => '<< >>'),
+    // Objects 41 to 1042: a chain whose /Next runs 1,001 actions deep.
+    ...Array.from({ length: 1002 }, (_, i) => `<< /S /Named /N /Print ${i < 1001 ? `/Next ${42 + i} 0 R` : ''} >>`),
+  ]
+  assert.equal(bodies.length, 1042)
+  withPdf(buildPdf(bodies), (doc) => {
+    const before = [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    const started = Date.now()
+    const form = takeJson(m._INK_Form(doc))
+    assert.ok(Date.now() - started < 5000, `the form report took ${Date.now() - started} ms`)
+    const field = (name) => form.fields.find((f) => f.name === name)
+    const first = (name) => field(name).widgets[0]
+    const failures = []
+    const check = (label, fn) => {
+      try {
+        fn()
+      } catch (error) {
+        failures.push(`${label}: ${error.message}`)
+      }
+    }
+    check('a looping /Next gives each action once', () => {
+      const action = first('loop').action
+      assert.deepEqual(action.next.map((a) => [a.s, a.name ?? a.uriHex]), [['Named', 'NextPage'], ['URI', hex('http://a')]])
+      assert.ok(action.next.every((a) => !('next' in a)))
+      assert.equal(first('loop').truncated, undefined)
+    })
+    check('a /Next 1,001 deep gives 1,000', () => {
+      assert.equal(first('deep').action.next.length, 1000)
+      assert.equal(first('deep').truncated, true)
+    })
+    check('a file specification with no name', () =>
+      assert.deepEqual(first('sub1').action, { s: 'SubmitForm', submit: { fileKind: 'spec', fields: ['a'], refs: [[8, 0]], flags: 4 } }),
+    )
+    check('a submit by string, and by /UF in the chain', () => {
+      const action = first('sub2').action
+      assert.deepEqual(action.submit, { fileKind: 'string', file: 'http://x/s', fields: [], refs: [], flags: 0 })
+      assert.deepEqual(action.next, [{ s: 'SubmitForm', submit: { fileKind: 'spec', specFile: 'f.cgi', specUnicodeFile: 'u', fields: [], refs: [], flags: 0 } }])
+    })
+    check('a GoTo to a page and to a name the file lacks', () => {
+      const action = first('goto').action
+      assert.deepEqual([action.destination.page, action.destination.fit, action.destination.pageRef], [0, 'Fit', [3, 0]])
+      assert.deepEqual(action.next, [{ s: 'GoTo', destination: { nameHex: hex('nowhere') } }])
+    })
+    check('a widget /Dest with no /A', () => {
+      const w = first('dest')
+      assert.deepEqual([w.action, w.destination.page, w.destination.fit, w.destination.args], [undefined, 0, 'XYZ', [0, 0, 0, null]])
+      assert.equal(first('goto').destination, undefined)
+    })
+    check('a signature and its /Lock with no /Fields', () => {
+      assert.deepEqual(field('sig').signature, { references: [{ method: 'FieldMDP', action: 'Include', fields: ['a'], refs: [[7, 0]], p: 2 }] })
+      assert.deepEqual(field('sig').lock, { fields: [], refs: [] })
+    })
+    check('a /Lock on a field that is not a signature', () => {
+      assert.deepEqual(field('zz').lock, { action: 'Include', fields: ['own'], refs: [[13, 0]] })
+      assert.equal(field('zz').signature, undefined)
+    })
+    check('DocMDP', () => assert.deepEqual(form.docMdp, { references: [{ method: 'DocMDP', fields: [], refs: [], p: 1 }] }))
+    check('values and /PMD from the parent', () => {
+      const w = first('box')
+      assert.deepEqual([w.valueName, w.defaultValueName, w.paperMetadataInherited, w.pmd], ['Yes', 'Off', true, undefined])
+      assert.equal(first('own').paperMetadataInherited, undefined)
+    })
+    check('the /DA font through /DR', () =>
+      assert.deepEqual(
+        ['box', 'own', 'zz', 'formda'].map((name) => first(name).defaultAppearanceFont),
+        ['Helvetica', 'Courier', undefined, 'Helvetica'],
+      ),
+    )
+    assert.deepEqual(failures, [], failures.join('\n'))
+    assert.equal(form.truncated, true, 'the chain past 1,000 is cut')
+    assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), 'the form report changed what a save writes')
+    assert.ok(sameSave(saveWith(doc, 1), before[1]), 'the form report changed what an incremental save writes')
   })
 }
 

@@ -39,9 +39,43 @@ extern "C" {
 // Sources are charged to the 16 MB as they are written. A key whose chain
 // holds no JavaScript is left out. A cut source or chain sets the entry's
 // "truncated", wherever the source is reached from.
+//
+// Action = { "s": "URI", "uriHex": "..." } | { "s": "Named", "name": "Print" }
+//        | { "s": "ResetForm", "fields": [Text], "refs": [[n, g]],
+//            "flags": 0 }
+//        | { "s": "SubmitForm", "submit": { "fileKind": "string" | "spec" |
+//            "other", "file": Text, "specFile": Text,
+//            "specUnicodeFile": Text, "fields": [Text], "refs": [[n, g]],
+//            "flags": 4 } }
+//        | { "s": "GoTo", "destination": Dest }
+//        | { "s": "Launch" | "GoToR", "fileKind": "string" | "spec" |
+//            "other", "fileHex": "...", "fileSpecFHex": "...",
+//            "fileSpecUFHex": "..." }
+//        | { "s": "<other /S>" }
+// "fields" and "refs" are a /Fields array's entries: one written as a
+// reference is in "refs", whatever it refers to, a text string included; one
+// written as a string is in "fields"; any other is left out. PDF.js reads
+// /Fields the same way. "flags" is /Flags as an integer, 0 when it is not a
+// number. A submit's "fileKind" says what /F is (absent when /F is absent or
+// null): a string, whose text is "file", a file specification dictionary,
+// whose /F and /UF text strings are "specFile" and "specUnicodeFile" (each
+// absent when that entry is not a string), or anything else; nothing judges
+// them or builds an address from them. A GoTo's "destination" is its /D,
+// absent when it has none. Dest is the shape links.h describes, for a
+// destination of this file, a named one's bytes cut at 512 KB.
+//
+// Lock = { "action": "Include", "fields": [Text], "refs": [[n, g]] }
+// A /Lock or /TransformParams dictionary: "action" is /Action when it is a
+// name, "fields" and "refs" its /Fields as an action's.
+//
+// Signature = { "references": [ Lock & { "method": "FieldMDP", "p": 1 } ] }
+// A signature dictionary's /Reference: one entry for each entry that is a
+// dictionary whose /TransformParams is a dictionary, in order, written as a
+// Lock of /TransformParams, with "method" its /TransformMethod when that is a
+// name and "p" /TransformParams' /P when that is a number.
 
 // { "kind": "none" | "acroform" | "xfa", "needAppearances": false,
-//   "da": Text, "q": 0,
+//   "da": Text, "q": 0, "docMdp": Signature,
 //   "fields": [ {
 //     "name": "header.ref", "objectNumber": 9, "generation": 0,
 //     "origin": "acroform" | "recovered",
@@ -53,6 +87,7 @@ extern "C" {
 //     "options": [ { "exportValue": "gb",
 //     "displayValue": "United Kingdom" } ], "maxLength": 6, "topIndex": 0,
 //     "tooltip": "Header", "opt": [Text | null], "walkIndex": 3,
+//     "signature": Signature, "lock": Lock,
 //     "widgets": [ {
 //       "objectNumber": 10, "generation": 0, "page": 0, "annotIndex": 17,
 //       "rect": [...], "rectOk": true, "flags": 4, "hasAppearance": true,
@@ -61,17 +96,12 @@ extern "C" {
 //       "borderStyle": {...}, "border": [...], "borderColor": [...],
 //       "backgroundColor": [...], "rotation": 90, "caption": Text,
 //       "rotate": 90, "q": 1, "tooltip": Text, "da": Text, "pmd": true,
+//       "paperMetadataInherited": true, "valueName": "Yes",
+//       "defaultValueName": "Off", "defaultAppearanceFont": "Helvetica",
 //       "selectedIndices": [1],
 //       "scripts": Scripts,
-//       "action": { "s": "URI", "uriHex": "..." } | { "s": "Named",
-//                 "name": "Print" } | { "s": "ResetForm", "fields": [Text],
-//                 "refs": [[n, g]], "flags": 0 } | { "s": "Launch" | "GoToR",
-//                 "fileKind": "string" | "spec" | "other", "fileHex": "...",
-//                 "fileSpecFHex": "...", "fileSpecUFHex": "..." } |
-//                 { "s": "<other /S>" },
-//       (ResetForm: an entry of /Fields written as a reference is in "refs",
-//       whatever it refers to, a text string included; one written as a
-//       string is in "fields". PDF.js reads /Fields the same way.)
+//       "action": Action & { "next": [Action, ...] },
+//       "destination": Dest,
 //       "truncated": true } ],
 //     "truncated": true } ],
 //   "groups": [ {
@@ -96,7 +126,8 @@ extern "C" {
 // widget /Fields does not reach still gives its field ("origin":
 // "recovered"). PDFium loads the field tree 33 levels deep and leaves out a
 // field with no name. "kind" is the form's kind as the catalog declares it;
-// "needAppearances", "da" and "q" are /AcroForm's.
+// "needAppearances", "da" and "q" are /AcroForm's. "docMdp" is the catalog's
+// /Perms /DocMDP when it is a dictionary, a Signature.
 //
 // A field: "name" its full name; "objectNumber" and "generation" absent for
 // a direct dictionary; "kind" PDFium's reading of /FT and /Ff; "flags" /Ff,
@@ -126,7 +157,11 @@ extern "C" {
 // it come "t" and "parentIsWalkParent", as for a group.
 // "options" is /Opt of a choice field as PDFium reads it. "maxLength" is
 // /MaxLen of a text field, present when it is not 0. "topIndex" is a list
-// box's /TI. "tooltip" is the field dictionary's own /TU.
+// box's /TI. "tooltip" is the field dictionary's own /TU. "signature" is
+// given when /FT, inherited, is the name Sig and the field's own /V is a
+// dictionary: that dictionary as a Signature. "lock" is the field's own
+// /Lock when it is a dictionary, a Lock, whatever the field's kind. Which
+// fields a lock or a transform covers is the caller's to work out.
 //
 // A widget, in the order the field lists them: "page" is the index of the
 // page whose /Annots holds it and "annotIndex" its place there, both -1 when
@@ -143,8 +178,23 @@ extern "C" {
 // /Parent, each key from the nearest dictionary (the widget first) whose
 // action under it holds JavaScript. That is how PDF.js reads a widget's
 // actions, and the viewer's reader follows it today. "action" is the
-// widget's own /A when it is a dictionary; only the first action of a chain
-// is described.
+// widget's own /A when it is a dictionary, an Action, with "next": the
+// actions of its /Next chain, depth first (an action, then its own /Next,
+// then the next entry of the array that held it), each dictionary once, /A
+// included, at most 1,000, each an Action without a "next" of its own;
+// absent when the chain holds no action. A chain cut by that cap, or an
+// array of /Next read only 1,001 entries far, sets "truncated". Each action
+// of the chain is charged 1 KB. "destination" is the widget's /Dest, as a
+// Dest, when /A is not a dictionary and /Dest is present. "pmd" is the
+// widget's own; "paperMetadataInherited" is true when the widget or a
+// dictionary along /Parent has /PMD, whatever it holds. "valueName" and
+// "defaultValueName" are /V and /DV when they are names, each taken from the
+// nearest dictionary along /Parent that has the key, the widget first.
+// "defaultAppearanceFont" is the /BaseFont name of the font the widget's /DA
+// names in its first Tf, /DA read as PDFium's CPDF_DefaultAppearance reads it
+// (along /Parent, then /AcroForm's when that gives none), found in the
+// widget's own /DR /Font, else in /AcroForm /DR /Font, each step a
+// dictionary and /BaseFont a name; absent when neither has it.
 // For a Launch or GoToR action, "fileKind" says what /F is (absent when /F is
 // absent or null): a string, whose bytes are "fileHex", a file specification
 // dictionary, whose /F and /UF strings are "fileSpecFHex" and
