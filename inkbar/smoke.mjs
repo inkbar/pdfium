@@ -3459,6 +3459,31 @@ function checkFacts(module, doc, index, label) {
   fresh._INK_Destroy()
 }
 
+// INK_Annots_Page loads no font: a free text whose appearance shows text in
+// an unembedded GB1 font gives its style, and the font mapper is not asked
+// for a face, so a font registered after it still serves the render.
+{
+  const fresh = await createModule()
+  fresh._INK_Init()
+  const pdf = fontCases.find((c) => c.name === 'an annotation appearance').pdf
+  const buf = fresh._malloc(pdf.length)
+  fresh.HEAPU8.set(pdf, buf)
+  const doc = fresh._FPDF_LoadMemDocument64(buf, pdf.length, 0)
+  assert.notEqual(doc, 0)
+  const misses = fresh._INK_Fonts_TakeMisses()
+  const ptr = fresh._INK_Annots_Page(doc, 0)
+  const annots = JSON.parse(cString(ptr, fresh)).annots
+  fresh._INK_Json_Free(ptr)
+  assert.deepEqual(annots[0].appearanceText, { fontSize: 40, color: [0] })
+  assert.equal(fresh._INK_Fonts_TakeMisses(), misses, 'INK_Annots_Page loaded a font')
+  // A render then asks for the face, as it would have without the report.
+  freshRender(fresh, doc)
+  assert.equal(fresh._INK_Fonts_TakeMisses(), FONT_KEYS.simplifiedChinese, 'the render did not ask for the GB1 face')
+  fresh._FPDF_CloseDocument(doc)
+  fresh._free(buf)
+  fresh._INK_Destroy()
+}
+
 // INK_Text_*: a page's characters as PDFium's text page reports them.
 const LETTER = [0, 0, 612, 792]
 const letterBox = `[${LETTER.join(' ')}]`
@@ -5555,6 +5580,34 @@ function savedIds(doc, encrypted = false) {
   assert.deepEqual(plainIds, Array.from({ length: 18 }, (_, i) => `saved-${i + 1}`).sort())
   assert.deepEqual(encryptedIds, ['encrypted-1', 'encrypted-2'])
   assert.deepEqual(plainIds.filter((id) => encryptedIds.includes(id)), encryptedIds.filter((id) => plainIds.includes(id)))
+  // saved-annotations-encrypted.pdf: saved-annotations.pdf AES-256 encrypted
+  // by qpdf (user password "inkbar"). Annotation by annotation, in /Annots
+  // order, it gives back the same saved data, byte for byte.
+  const twin = readFileSync(new URL('./testdata/saved-annotations-encrypted.pdf', import.meta.url))
+  const allData = (doc) => {
+    const pages = []
+    for (let page = 0; page < m._FPDF_GetPageCount(doc); page++) {
+      pages.push(
+        takeJson(m._INK_Annots_Page(doc, page)).annots.map((a) => [a.index, a.subtype, a.savedData === true ? savedData(doc, page, a.objectNumber, a.generation) : null]),
+      )
+    }
+    return pages
+  }
+  const plainData = withPdf(plain, allData)
+  const twinData = withPdfPassword(twin, 'inkbar', (doc) => {
+    assert.deepEqual(savedIds(doc, true), plainIds)
+    return allData(doc)
+  })
+  assert.equal(plainData.flat().filter(([, , data]) => data).length, 18)
+  assert.equal(twinData.length, plainData.length)
+  plainData.forEach((annots, page) => {
+    assert.equal(twinData[page].length, annots.length, `page ${page}`)
+    annots.forEach(([index, subtype, data], i) => {
+      const [twinIndex, twinSubtype, twinBytes] = twinData[page][i]
+      assert.deepEqual([twinIndex, twinSubtype], [index, subtype], `page ${page} entry ${i}`)
+      assert.ok(data === null ? twinBytes === null : twinBytes?.equals(data), `the saved data of page ${page} entry ${i} differs`)
+    })
+  })
   // Without the password nothing opens, so nothing is read.
   const buf = heapBytes(encrypted)
   assert.equal(m._FPDF_LoadMemDocument64(buf, encrypted.length, 0), 0)
@@ -5585,7 +5638,7 @@ function savedIds(doc, encrypted = false) {
   const square = (gloss) => `<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] /INKB_Gloss ${gloss} >>`
   const pdf = onePagePdf(
     '',
-    { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R]' },
+    { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R 22 0 R 23 0 R]' },
     [
       square('(text)'),
       square('14 0 R'),
@@ -5603,6 +5656,11 @@ function savedIds(doc, encrypted = false) {
       streamObject('', Buffer.alloc(8 * MB)),
       '<< /Length 5 /Filter /FlateDecode >>\nstream\nxxxxx\nendstream',
       square('17 0 R'),
+      square('24 0 R'),
+      square('25 0 R'),
+      // Rows of 4 bytes under a PNG predictor: Sub, then Up.
+      streamObject('/DecodeParms << /Predictor 12 /Columns 4 >>', Buffer.from([1, 1, 1, 1, 1, 2, 1, 1, 1, 1])),
+      streamObject('/DecodeParms << /Predictor 2 /Columns 4 >>', Buffer.from([1, 2, 3, 4])),
     ],
   )
   withPdf(pdf, (doc) => {
@@ -5610,8 +5668,10 @@ function savedIds(doc, encrypted = false) {
     const { annots } = takeJson(m._INK_Annots_Page(doc, 0))
     assert.deepEqual(
       annots.map((a) => [a.objectNumber, a.savedData === true]),
-      [[6, false], [7, false], [8, true], [9, true], [10, true], [11, true], [12, true], [13, true]],
+      [[6, false], [7, false], [8, true], [9, true], [10, true], [11, true], [12, true], [13, true], [22, true], [23, true]],
     )
+    assert.deepEqual([...savedData(doc, 0, 22, 0)], [1, 2, 3, 4, 2, 3, 4, 5], 'a PNG predictor is undone')
+    assert.equal(savedData(doc, 0, 23, 0), null, 'a TIFF predictor')
     for (const number of [6, 7, 8, 9, 13]) assert.equal(savedData(doc, 0, number, 0), null, `object ${number}`)
     assert.equal(savedData(doc, 0, 10, 0).toString(), '{"id":"flate"}')
     assert.equal(savedData(doc, 0, 11, 0).toString(), '{"id":"plain"}')
@@ -5624,7 +5684,7 @@ function savedIds(doc, encrypted = false) {
     assert.equal(savedData(doc, -1, 10, 0), null, 'page -1')
     assert.equal(savedData(0, 0, 10, 0), null, 'no document')
     // The document is still read and saved as before.
-    assert.equal(takeJson(m._INK_Annots_Page(doc, 0)).annots.length, 8)
+    assert.equal(takeJson(m._INK_Annots_Page(doc, 0)).annots.length, 10)
     assert.equal(savedData(doc, 0, 10, 0).toString(), '{"id":"flate"}')
     assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before), 'reading saved data changed what a save writes')
   })
@@ -5642,7 +5702,7 @@ function savedIds(doc, encrypted = false) {
   const pdf = onePagePdf(
     '',
     {
-      page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R]',
+      page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 19 0 R]',
       catalog: '/AcroForm << /Fields [] /DR << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>',
     },
     [
@@ -5659,6 +5719,9 @@ function savedIds(doc, encrypted = false) {
       appearance('1 0 0 rg q 1 0 0 1.5 0 0 cm /Fm0 Do Q', '/Resources << /XObject << /Fm0 17 0 R >> >>'),
       streamObject(`/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Matrix [2 0 0 2 0 0] ${font}`, '0 1 0 0 k BT /F1 5 Tf (A) Tj ET'),
       appearance('0 0 1 RG BT /F1 7 Tf (A) Tj ET', ''),
+      freeText('/AP << /N 20 0 R >> /Popup << /Type /Annot /Subtype /Popup /Rect [0 0 10 10] >>'),
+      // A /Matrix that scales by 3, and a text matrix of 2: 4 x 2 x 3.
+      streamObject(`/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Matrix [3 0 0 3 0 0] ${font}`, '/DeviceCMYK cs BT /F1 4 Tf 2 0 0 2 0 0 Tm [(A) 5 (B)] TJ ET'),
     ],
   )
   withPdf(pdf, (doc) => {
@@ -5672,6 +5735,8 @@ function savedIds(doc, encrypted = false) {
     assert.deepEqual(at(9).appearanceText, { fontSize: 15, color: [0, 1, 0, 0] })
     assert.deepEqual(at(10).appearanceText, { fontSize: 7, color: [0] }, 'a font from the page\'s resources')
     assert.equal(at(11).appearanceText, undefined, 'only a free text')
+    assert.deepEqual(at(19).appearanceText, { fontSize: 24, color: [0, 0, 0, 1] }, 'an appearance /Matrix, and CMYK black from cs')
+    assert.deepEqual([at(19).popup, 'popupRef' in at(19)], [true, false], 'a direct /Popup')
     assert.deepEqual([at(7).callout, at(7).fringe, at(7).lineEnding], [[10, 20, 30, 40, 50, null], [1, 2, 3, 4], 'OpenArrow'])
     assert.deepEqual([at(8).lineEnding, at(8).lineEndings], [undefined, ['None', 'OpenArrow']])
     assert.deepEqual(

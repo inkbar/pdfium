@@ -509,14 +509,18 @@ void AppendDestination(std::string* out,
 }
 
 // ,"submit":{ "fileKind", "file", "specFile", "specUnicodeFile", "fields",
-// "refs", "flags" } of a SubmitForm action. "fileKind" is absent when /F is.
+// "refs", "flags" } of a SubmitForm action, or null when |budget| cannot take
+// its keys. "fileKind" is absent when /F is.
 void AppendSubmit(std::string* out,
                   const CPDF_Dictionary* action,
                   Budget* budget,
                   bool* cut) {
+  AppendNextKey(out, "submit");
   // The keys, as the entry's kItemCost covers an entry.
   if (!budget->Take(4 * kItemCost)) {
     *cut = true;
+    out->append("null");
+    return;
   }
   std::string body;
   RetainPtr<const CPDF_Object> file = EntryFor(action, "F");
@@ -542,7 +546,6 @@ void AppendSubmit(std::string* out,
   AppendFieldList(&body, action, budget, cut);
   AppendNextKey(&body, "flags");
   body.append(std::to_string(action->GetIntegerFor("Flags")));
-  AppendNextKey(out, "submit");
   out->push_back('{');
   out->append(body, 1, std::string::npos);
   out->push_back('}');

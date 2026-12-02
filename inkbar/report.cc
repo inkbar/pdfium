@@ -854,6 +854,10 @@ char* Copy(const std::string& text) {
 
 namespace {
 
+// Room past compressBound() for a stored stream whose deflate data is laid
+// out less tightly than zlib's (more blocks, a preset dictionary's id).
+constexpr size_t kDeflateMargin = 64 * 1024;
+
 // All that |raw| inflates to, read to the end of the zlib stream; nullopt
 // when it goes bad or ends first, or gives more than |limit| bytes. Never
 // holds more than |limit|.
@@ -940,6 +944,12 @@ std::optional<DataVector<uint8_t>> DecodeWhole(const CPDF_Stream* stream,
       params.has_value() ? fxcodec::GetPredictor(params.value().predictor)
                          : fxcodec::PredictorType::kNone;
   if (predictor == fxcodec::PredictorType::kTiff) {
+    return std::nullopt;
+  }
+  // Deflate grows data it cannot shrink by at most what compressBound()
+  // allows; a stored stream longer than that, with a margin, cannot inflate
+  // to |limit| or less, and is not read.
+  if (stream->GetRawSize() > compressBound(limit) + kDeflateMargin) {
     return std::nullopt;
   }
   auto acc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(stream));

@@ -39,9 +39,9 @@ extern "C" {
 // not finite is null. A reference is [number, generation], the generation
 // that of the object the file holds under the number, 0 when none.
 
-// Reads /Annots from the page dictionary without parsing the page's content.
-// It parses only a free text's appearance stream, which may load the fonts
-// that stream uses.
+// Reads /Annots from the page dictionary without parsing the page's content,
+// so it loads no font: a free text's appearance stream is read with PDFium's
+// content tokenizer, which loads none either.
 // { "tabs": "S", "annots": [ {
 //     "index": 0, "subtype": "Text", "objectNumber": 12, "generation": 0,
 //     "rect": [l, b, r, t] | null, "rectOk": true, "flags": 4,
@@ -102,18 +102,24 @@ extern "C" {
 // /DR /Font, else in /AcroForm /DR /Font, each step a dictionary and
 // /BaseFont a name; absent when neither has it.
 // "appearanceText" is given for a /FreeText with a normal appearance stream
-// (/AP /N, or its state under /AS) that shows text: the first text object
-// PDFium parses from it, in content order, the forms it paints included,
-// depth first. The stream is parsed with the page's /Resources as the
-// fallback, as it is drawn. "fontSize" is the Tf size times the vertical
-// scale (the length of the transformed unit y vector) of the text object's
-// matrix, which holds /Tm, the CTM and the form's /Matrix, and of the
-// matrices of the forms above it. "color" is the fill colour in force there,
-// its components as set (1, 3 or 4), given only for a gray, RGB or CMYK space
-// (device, calibrated or ICC based). A key is absent when the stream gives no
-// answer (a size that is not finite, a colour in any other space); the
-// object is absent when the stream shows no text. Each stream is parsed once
-// a report.
+// (/AP /N, or its state under /AS) that shows text: the first operator that
+// would make PDFium add a text object once a Tf has set a font (Tj, ' and "
+// with a string that is not empty, TJ with a string), in content order, the
+// forms it paints with Do followed depth first (at most 64 deep, a form that
+// paints itself stopped), each form's resources chosen as PDFium chooses
+// them with the page's /Resources as the fallback. Only q and Q, cm, BT, Tm,
+// Tf and the fill colour operators (g, rg, k, cs, sc, scn) are followed.
+// "fontSize" is the Tf size times the vertical scale (the length of the
+// transformed unit y vector) of the text matrix, then the CTM, then the
+// /Matrix of each form, the appearance's own included, and of the CTM each
+// was painted with. "color" is the fill colour in force there, its
+// components as set (1, 3 or 4): [0] when none was set, the space's initial
+// colour after cs, and for sc and scn their 1, 3 or 4 numbers, given only
+// for a gray, RGB or CMYK space (device, calibrated or ICC based). A key is
+// absent when the stream gives no answer (a size that is not finite, a
+// colour in any other space or a pattern); the object is absent when the
+// stream shows no text. Each stream is read once a report, and nothing is
+// kept on the document.
 char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index);
 
 // The saved data of an annotation Inkbar wrote: its /INKB_Gloss stream,
