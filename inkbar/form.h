@@ -77,6 +77,8 @@ extern "C" {
 
 // { "kind": "none" | "acroform" | "xfa", "needAppearances": false,
 //   "da": Text, "q": 0, "docMdp": Signature,
+//   "signatures": [ { "field": "approval", "signature": Signature,
+//                     "lock": Lock, "truncated": true } ],
 //   "fields": [ {
 //     "name": "header.ref", "objectNumber": 9, "generation": 0,
 //     "origin": "acroform" | "recovered",
@@ -129,6 +131,17 @@ extern "C" {
 // field with no name. "kind" is the form's kind as the catalog declares it;
 // "needAppearances", "da" and "q" are /AcroForm's. "docMdp" is the catalog's
 // /Perms /DocMDP when it is a dictionary, a Signature.
+//
+// "signatures" comes before "fields" and is charged to the budget first, so
+// a form whose fields the budget cuts still gives every signature and lock.
+// It has an entry for each field, in the order of "fields", whose /FT,
+// inherited, is the name Sig and whose own /V or own /Lock is a dictionary:
+// "field" its full name, "signature" and "lock" as the field's own
+// "signature" and "lock" give them, each present when the file has it; the
+// field's entry in "fields" keeps both. A form refused as "tooLarge" gives
+// the signature fields among the first 50,000 dictionaries of the walk
+// "groups" describes, named by their full names. An entry the budget cut has
+// "truncated": true and ends the list.
 //
 // A field: "name" its full name; "objectNumber" and "generation" absent for
 // a direct dictionary; "kind" PDFium's reading of /FT and /Ff; "flags" /Ff,

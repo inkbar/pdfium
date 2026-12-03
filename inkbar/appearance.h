@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Edward Coleridge Smith
 //
-// Installs a caller-drawn appearance stream on an annotation, and stores
-// Inkbar's annotation data beside it.
+// Installs a caller-drawn appearance stream on an annotation, stores
+// Inkbar's annotation data beside it, and gives what an update of an
+// annotation in place needs beyond PDFium's own setters: a key removed, the
+// annotation moved to the end of its page's /Annots, and its pop-up.
 //
 // An INK_APPEARANCE is a Form XObject being built. INK_Appearance_New starts
 // one; the Add functions name resources its content uses;
@@ -101,6 +103,40 @@ int INK_Annot_SetAppearance(FPDF_ANNOTATION annot, INK_APPEARANCE* a);
 int INK_Annot_SetData(FPDF_ANNOTATION annot,
                       const unsigned char* json,
                       size_t len);
+
+// Removes |key| (a name's bytes, without the slash) from the annotation's own
+// dictionary. Returns 1 when it was there, 0 when it was not (nothing is
+// changed), and -1 on bad input: a NULL handle or one whose annotation is
+// gone, a NULL or empty key, or one of the keys an annotation cannot lose:
+// /Type, /Subtype, /Rect (without them it is no annotation), /P (its page)
+// and /Parent (a pop-up's parent, a widget's field). Removing /AP removes
+// every appearance; to drop only the rollover and down appearances, install
+// a normal one with INK_Annot_SetAppearance, which replaces the whole /AP.
+// Nothing else is touched: the value removed stays in the document while
+// anything else refers to it, and a full save leaves it out otherwise.
+int INK_Annot_RemoveKey(FPDF_ANNOTATION annot, const char* key);
+
+// Moves the annotation's entry to the end of |page|'s /Annots, keeping its
+// object, its object number and every other entry's order; the handle stays
+// valid. Returns 1 on success, also when it is already last (then nothing is
+// written), and 0 when the annotation is not of |page|, is written inline
+// in /Annots (it has no object of its own), or is listed there more than
+// once. Places in /Annots after the old one move down by one, so a caller
+// holding places (INK_Annot_Draw's |annot_index|, a report's "index") reads
+// the page again. PDFium keeps no list of a page's annotations to go stale:
+// a render lists them afresh, and one under way (INK_Render_Start) has
+// already listed them.
+int INK_Annot_MoveToEnd(FPDF_PAGE page, FPDF_ANNOTATION annot);
+
+// The annotation's /Popup as a handle on |page|, closed with
+// FPDFPage_CloseAnnot; NULL unless /Popup is a reference to another object
+// that is a dictionary with /Subtype /Popup and is listed in |page|'s
+// /Annots exactly once, as a reference. So a /Popup that names the
+// annotation itself, one written inline, one not on the page, one listed
+// twice and one that is no pop-up give NULL, as do a NULL handle, one whose
+// annotation is gone and an annotation of another page. Never writes to the
+// document.
+FPDF_ANNOTATION INK_Annot_Popup(FPDF_PAGE page, FPDF_ANNOTATION annot);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -60,6 +60,7 @@ extern "C" {
 //     "fringe": [l, t, r, b], "lineEnding": "OpenArrow",
 //     "defaultAppearanceFont": "Helvetica",
 //     "appearanceText": { "fontSize": 12, "color": [0.5] },
+//     "richText": Text, "keys": ["Contents", "F", "Rect", "Subtype"],
 //     "truncated": true } ],
 //   "truncated": false }
 // Each entry takes from the report's 16 MB as it is written (keys charged
@@ -133,6 +134,20 @@ extern "C" {
 // or with another filter, or passes either limit, gives no "appearanceText",
 // and once the report's units or bytes are spent no free text after it
 // does; "appearanceText" is optional, so this is not "truncated".
+// "keys" is given for every entry: the names of the dictionary's own keys
+// (not those of /AP or any dictionary inside it), written as other names
+// are, in byte order (PDFium's parser keeps a dictionary sorted by key, a key
+// written twice once), at most 256; past that the entry has "truncated":
+// true. A key is listed whatever it holds, null included.
+// "richText" is /RC: a text string as Text; or a stream decoded whole within
+// 1 MB (no filter, or one FlateDecode with a PNG predictor undone, through
+// the bounded decode INK_Annot_SavedData uses, the inflate stopped at the
+// cap), its bytes then read as a text string's. A stream that does not
+// decode within 1 MB, or with another filter, gives no "richText"; "keys"
+// still lists RC. A report reads at most 64 MB of /RC streams, each charged
+// its stored bytes (at most 2 MB) and what it decoded to (1 MB when it did
+// not): once less than 3 MB is left, a later stream is not read and its
+// entry has "truncated": true. Never writes to the document.
 char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index);
 
 // The saved data of an annotation Inkbar wrote: its /INKB_Gloss stream,

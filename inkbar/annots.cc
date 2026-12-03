@@ -37,6 +37,7 @@
 #include "core/fxcrt/fx_coordinates.h"
 #include "core/fxcrt/fx_number.h"
 #include "core/fxcrt/retain_ptr.h"
+#include "core/fxcrt/span.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
 #include "inkbar/json.h"
 #include "inkbar/report.h"
@@ -140,6 +141,16 @@ constexpr size_t kMaxStyleDecodeBytes = 64 * 1024 * 1024;
 // The most operands kept for an operator, as PDFium's content parser keeps.
 constexpr size_t kMaxOperands = 16;
 
+// The most key names an entry lists.
+constexpr size_t kMaxKeys = 256;
+// The work one report may spend reading /RC streams: each is charged its
+// stored bytes, at most 2 MB (the most the bounded decode reads for a 1 MB
+// cap), and what it decodes to, or the whole 1 MB cap when it did not decode
+// within it. Once less than one stream's worst case (3 MB) is left, the free
+// texts after it get no "richText" and are cut. Real rich text is a few KB.
+constexpr size_t kMaxRichTextDecodeBytes = 64 * 1024 * 1024;
+constexpr size_t kRichTextStoredCharge = 2 * kMaxTextBytes;
+
 // The text style of the first text an appearance stream shows: the font size
 // scaled to the stream's space (not finite when none) and the fill colour's
 // components (empty when none can be given).
@@ -159,6 +170,8 @@ struct Context {
   // What is left of kMaxStyleWork and of kMaxStyleDecodeBytes.
   size_t style_work = kMaxStyleWork;
   size_t style_decode = kMaxStyleDecodeBytes;
+  // What is left of kMaxRichTextDecodeBytes.
+  size_t rich_text_decode = kMaxRichTextDecodeBytes;
 };
 
 // The page's /Resources, from it or the nearest /Parent that has them, as
@@ -226,8 +239,13 @@ class StyleReader {
 
  private:
   // Takes |units| of work; false, and the walk stopped, once it is spent.
+  // A walk stopped for another reason takes nothing and leaves what the
+  // report has left for later free texts.
   bool Work(size_t units) {
-    if (stopped_ || units > *work_) {
+    if (stopped_) {
+      return false;
+    }
+    if (units > *work_) {
       *work_ = 0;
       stopped_ = true;
       return false;
@@ -617,6 +635,84 @@ void AppendDefaultAppearanceFont(std::string* out,
   }
 }
 
+// ,"keys":[names] of |annot|'s own keys in PDFium's order (byte order: the
+// parser keeps a dictionary sorted by key), at most kMaxKeys of them and as
+// many as |budget| allows. Sets |*cut| when there were more.
+void AppendKeys(std::string* out,
+                const CPDF_Dictionary* annot,
+                Budget* budget,
+                bool* cut) {
+  AppendNextKey(out, "keys");
+  out->push_back('[');
+  size_t written = 0;
+  CPDF_DictionaryLocker locker(annot);
+  for (const auto& item : locker) {
+    if (written == kMaxKeys) {
+      *cut = true;
+      break;
+    }
+    const size_t mark = out->size();
+    if (written > 0) {
+      out->push_back(',');
+    }
+    AppendName(out, item.first);
+    if (!budget->Take(out->size() - mark)) {
+      out->resize(mark);
+      *cut = true;
+      break;
+    }
+    ++written;
+  }
+  out->push_back(']');
+}
+
+// ,"richText": /RC as text: a text string as other text strings are written,
+// or a stream decoded whole within the text cap (kMaxTextBytes) through the
+// bounded decode saved data uses, its bytes then read as a text string's.
+// Absent when /RC is neither, or a stream that does not decode within the
+// cap; "keys" still lists RC. A stream met once the report's allowance for
+// them is spent is left out and cut.
+void AppendRichText(std::string* out,
+                    Context* context,
+                    const CPDF_Dictionary* annot,
+                    Budget* budget,
+                    bool* cut) {
+  RetainPtr<const CPDF_Object> rc = EntryFor(annot, "RC");
+  if (!rc) {
+    return;
+  }
+  if (rc->IsString()) {
+    AppendNextKey(out, "richText");
+    AppendFileText(out, rc->GetString(), kMaxTextBytes, budget, cut);
+    return;
+  }
+  const CPDF_Stream* stream = rc->AsStream();
+  if (!stream) {
+    return;
+  }
+  // Charged before it is read: at most kRichTextStoredCharge stored bytes are
+  // read and kMaxTextBytes decoded.
+  if (context->rich_text_decode < kRichTextStoredCharge + kMaxTextBytes) {
+    context->rich_text_decode = 0;
+    *cut = true;
+    return;
+  }
+  context->rich_text_decode -=
+      std::min(stream->GetRawSize(), kRichTextStoredCharge);
+  std::optional<DataVector<uint8_t>> decoded =
+      inkbar::report::DecodeWhole(stream, kMaxTextBytes);
+  context->rich_text_decode -=
+      decoded.has_value() ? decoded->size() : kMaxTextBytes;
+  if (!decoded.has_value()) {
+    return;
+  }
+  AppendNextKey(out, "richText");
+  AppendFileText(
+      out,
+      ByteString(ByteStringView(pdfium::span<const uint8_t>(decoded.value()))),
+      kMaxTextBytes, budget, cut);
+}
+
 // Writes as much of the entry as |budget| allows, and says "truncated" when
 // it cut anything.
 void AppendAnnot(std::string* out,
@@ -725,6 +821,8 @@ void AppendAnnot(std::string* out,
   AppendNameFor(out, annot, "LE", "lineEnding", budget, &cut);
   AppendDefaultAppearanceFont(out, context->doc, annot, budget, &cut);
   AppendAppearanceText(out, context, annot, budget, &cut);
+  AppendRichText(out, context, annot, budget, &cut);
+  AppendKeys(out, annot, budget, &cut);
   if (cut) {
     AppendNextKey(out, "truncated");
     out->append("true");
