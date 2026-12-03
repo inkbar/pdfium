@@ -50,6 +50,7 @@ extern "C" {
 //     "quads": [...], "color": [...], "interiorColor": [...], "opacity": 0.5,
 //     "contents": Text, "author": Text, "created": Text, "modified": Text,
 //     "icon": "Comment", "inReplyTo": [7, 0], "intent": "FreeTextCallout",
+//     "replyType": "Group", "rotate": 90,
 //     "line": [x1, y1, x2, y2], "lineEndings": ["None", "OpenArrow"],
 //     "vertices": [...], "inkLists": [[...], ...],
 //     "borderStyle": { "width": 1, "style": "D", "dash": [3, 2] },
@@ -89,7 +90,12 @@ extern "C" {
 // that is not a name is null). "inReplyTo" is /IRT when it is a reference;
 // it may name the annotation itself. "da" is /DA and "q" /Q, the
 // annotation's own, not inherited. "pmd" is true when /PMD is present.
-// "parent" is /Parent when it is a reference. "tabs" is the page's /Tabs, a
+// "parent" is /Parent when it is a reference. "replyType" is /RT, the reply
+// type of an annotation with /IRT (R or Group in ISO 32000-2), when it is a
+// name. "rotate" is the annotation's own /Rotate when it is a finite number,
+// written as other numbers are; ISO 32000 defines no /Rotate on an
+// annotation, but some editors write one. Another value leaves the key out,
+// and "keys" still lists RT or Rotate. "tabs" is the page's /Tabs, a
 // name, or null.
 // "savedData" is true when the dictionary has the key /INKB_Gloss, whatever
 // it holds (INK_Annot_SavedData gives its data only when it is a stream it

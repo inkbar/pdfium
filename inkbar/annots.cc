@@ -754,6 +754,13 @@ void AppendAnnot(std::string* out,
   AppendTextFor(out, annot, "M", "modified", budget, &cut);
   AppendNameFor(out, annot, "Name", "icon", budget, &cut);
   AppendNameFor(out, annot, "IT", "intent", budget, &cut);
+  AppendNameFor(out, annot, "RT", "replyType", budget, &cut);
+  if (const CPDF_Number* rotate = ToNumber(EntryFor(annot, "Rotate").Get())) {
+    if (rotate->IsInteger() || std::isfinite(rotate->GetNumber())) {
+      AppendNextKey(out, "rotate");
+      AppendNumber(out, rotate);
+    }
+  }
   RetainPtr<const CPDF_Object> irt = annot->GetObjectFor("IRT");
   if (irt && irt->IsReference()) {
     AppendNextKey(out, "inReplyTo");
