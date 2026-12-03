@@ -5825,7 +5825,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   // nothing about (/XYZ_Custom), a free text whose /RC is a string and one
   // whose /RC is a Flate stream; page 1 a note with a pop-up, the pop-up and
   // a note without one; page 2 values of /Rotate and /RT; page 3 /DS and
-  // appearance graphics states. annotation-update-encrypted.pdf is the same file
+  // appearance graphics states; page 4 language escapes in text. annotation-update-encrypted.pdf is the same file
   // AES-256 encrypted by qpdf, with an empty user password; qpdf numbered its
   // objects afresh, so object numbers come from the report.
   const richText =
@@ -6042,6 +6042,31 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
         `${label}: default style and graphics states`,
       )
       assert.ok(entries[1].keys.includes('DS'), `${label}: /DS 5 is still a key`)
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
+    })
+  }
+  // Page 4: language escapes in UTF-16BE text strings: /Contents with "en";
+  // /Contents with "enUS" and /T with "de"; plain text; /Contents that is no
+  // string. The report's text has the escapes taken out.
+  for (const [label, bytes, isEncrypted] of [
+    ['plain', plain, false],
+    ['AES-256', encrypted, true],
+  ]) {
+    withPdf(bytes, (doc) => {
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      const entries = annotsOf(doc, 4)
+      assert.deepEqual(
+        entries.map((a) => [a.textEscapes, a.contents, a.author]),
+        [
+          [['Contents'], 'Hi', undefined],
+          [['Contents', 'T'], 'Hi', 'Anna'],
+          [undefined, 'Plain', 'A'],
+          [undefined, undefined, undefined],
+        ],
+        `${label}: language escapes`,
+      )
+      for (const entry of entries) assert.equal(entry.truncated, undefined, `${label}: ${JSON.stringify(entry)}`)
       if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
       assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
     })

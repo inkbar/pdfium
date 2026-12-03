@@ -63,6 +63,7 @@ extern "C" {
 //     "appearanceText": { "fontSize": 12, "color": [0.5] },
 //     "appearanceAlpha": { "fill": [0.5], "stroke": [1] },
 //     "appearanceBlend": ["Multiply"], "defaultStyle": Text,
+//     "textEscapes": ["Contents", "T"],
 //     "richText": Text, "keys": ["Contents", "F", "Rect", "Subtype"],
 //     "truncated": true } ],
 //   "truncated": false }
@@ -155,6 +156,13 @@ extern "C" {
 // in each list; past either the entry has "truncated": true.
 // "defaultStyle" is /DS, the default style string, as Text when it is a text
 // string; another type leaves it out and "keys" still lists DS.
+// "textEscapes" names the annotation's own text strings among /Contents, /T,
+// /Subj, /RC and /DS (in that order) whose bytes hold a language escape (ISO
+// 32000-2 7.9.2.2): in UTF-16 with a byte order mark the code unit U+001B,
+// in UTF-8 with one or in PDFDocEncoding the byte 0x1B. The code itself is
+// not read. The report's Text has the escapes taken out (PDFium's
+// decoding), so this is how a caller knows that writing the text back would
+// drop them. Absent when no such string holds one.
 // "keys" is given for every entry: the names of the dictionary's own keys
 // (not those of /AP or any dictionary inside it), written as other names
 // are, in byte order (PDFium's parser keeps a dictionary sorted by key, a key

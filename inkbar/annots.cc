@@ -837,6 +837,60 @@ void AppendGraphicsStates(std::string* out,
   }
 }
 
+// Whether a text string's bytes hold a language escape (ISO 32000-2
+// 7.9.2.2), which PDFium's decoding takes out: in UTF-16 with a byte order
+// mark, a code unit U+001B; in UTF-8 with one, or in PDFDocEncoding, a byte
+// 0x1B. The code that follows is not read.
+bool HasLanguageEscape(const ByteString& bytes) {
+  const pdfium::span<const uint8_t> data = bytes.unsigned_span();
+  const bool big = data.size() >= 2 && data[0] == 0xFE && data[1] == 0xFF;
+  const bool little = data.size() >= 2 && data[0] == 0xFF && data[1] == 0xFE;
+  if (big || little) {
+    for (size_t i = 2; i + 1 < data.size(); i += 2) {
+      if ((big && data[i] == 0x00 && data[i + 1] == 0x1B) ||
+          (little && data[i] == 0x1B && data[i + 1] == 0x00)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return std::find(data.begin(), data.end(), uint8_t{0x1B}) != data.end();
+}
+
+// ,"textEscapes":[...]: which of the annotation's own text strings /Contents,
+// /T, /Subj, /RC and /DS hold a language escape, in that order; absent when
+// none does.
+void AppendTextEscapes(std::string* out,
+                       const CPDF_Dictionary* annot,
+                       Budget* budget,
+                       bool* cut) {
+  std::string names;
+  for (const char* key : {"Contents", "T", "Subj", "RC", "DS"}) {
+    RetainPtr<const CPDF_Object> value = EntryFor(annot, key);
+    if (!value || !value->IsString() ||
+        !HasLanguageEscape(value->GetString())) {
+      continue;
+    }
+    if (!names.empty()) {
+      names.push_back(',');
+    }
+    names.push_back('"');
+    names.append(key);
+    names.push_back('"');
+  }
+  if (names.empty()) {
+    return;
+  }
+  if (!budget->Take(kItemCost)) {
+    *cut = true;
+    return;
+  }
+  AppendNextKey(out, "textEscapes");
+  out->push_back('[');
+  out->append(names);
+  out->push_back(']');
+}
+
 // Writes as much of the entry as |budget| allows, and says "truncated" when
 // it cut anything.
 void AppendAnnot(std::string* out,
@@ -954,6 +1008,7 @@ void AppendAnnot(std::string* out,
   AppendAppearanceText(out, context, annot, budget, &cut);
   AppendGraphicsStates(out, annot, budget, &cut);
   AppendTextFor(out, annot, "DS", "defaultStyle", budget, &cut);
+  AppendTextEscapes(out, annot, budget, &cut);
   AppendRichText(out, context, annot, budget, &cut);
   AppendKeys(out, annot, budget, &cut);
   if (cut) {
