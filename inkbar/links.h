@@ -110,6 +110,22 @@ void INK_Json_Free(char* json);
 
 #ifdef __cplusplus
 }  // extern "C"
+
+#include <string>
+
+class CPDF_Document;
+class CPDF_Object;
+
+namespace inkbar::links {
+
+// Writes |dest| as the Dest above for a destination of this file (a page
+// number that is not a page of |doc| is -1), or null when it is neither a
+// string, a name nor an array. A named destination's bytes are written whole.
+void AppendLocalDest(std::string* out,
+                     CPDF_Document* doc,
+                     const CPDF_Object* dest);
+
+}  // namespace inkbar::links
 #endif
 
 #endif  // INKBAR_LINKS_H_

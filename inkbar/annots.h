@@ -10,6 +10,8 @@
 #ifndef INKBAR_ANNOTS_H_
 #define INKBAR_ANNOTS_H_
 
+#include <stdint.h>
+
 #include "public/fpdfview.h"
 
 #ifdef __cplusplus
@@ -38,7 +40,8 @@ extern "C" {
 // that of the object the file holds under the number, 0 when none.
 
 // Reads /Annots from the page dictionary without parsing the page's content,
-// so it loads no font.
+// so it loads no font: a free text's appearance stream is read with PDFium's
+// content tokenizer, which loads none either.
 // { "tabs": "S", "annots": [ {
 //     "index": 0, "subtype": "Text", "objectNumber": 12, "generation": 0,
 //     "rect": [l, b, r, t] | null, "rectOk": true, "flags": 4,
@@ -52,6 +55,11 @@ extern "C" {
 //     "borderStyle": { "width": 1, "style": "D", "dash": [3, 2] },
 //     "border": [0, 0, 1], "borderDash": [4, 2],
 //     "da": Text, "q": 1, "pmd": true, "parent": [9, 0],
+//     "savedData": true, "popup": true, "popupRef": [14, 0],
+//     "overlayText": Text, "callout": [x1, y1, x2, y2, x3, y3],
+//     "fringe": [l, t, r, b], "lineEnding": "OpenArrow",
+//     "defaultAppearanceFont": "Helvetica",
+//     "appearanceText": { "fontSize": 12, "color": [0.5] },
 //     "truncated": true } ],
 //   "truncated": false }
 // Each entry takes from the report's 16 MB as it is written (keys charged
@@ -82,7 +90,70 @@ extern "C" {
 // annotation's own, not inherited. "pmd" is true when /PMD is present.
 // "parent" is /Parent when it is a reference. "tabs" is the page's /Tabs, a
 // name, or null.
+// "savedData" is true when the dictionary has the key /INKB_Gloss, whatever
+// it holds (INK_Annot_SavedData gives its data only when it is a stream it
+// can decode). "popup" is true when the dictionary has the key /Popup, whatever it
+// holds, null included; "popupRef" is /Popup when it is a reference.
+// "overlayText" is /OverlayText, a text string. "callout" is /CL and "fringe"
+// /RD, arrays of numbers as written, any length (null for an entry that is
+// not a number). "lineEnding" is /LE when it is a single name ("lineEndings"
+// when it is an array). "defaultAppearanceFont" is the /BaseFont name of the
+// font the annotation's own /DA names in its first Tf, or /AcroForm's /DA
+// when the annotation has no /DA text string of its own, read as PDFium's
+// CPDF_DefaultAppearance reads /DA: the font's entry in the annotation's own
+// /DR /Font, else in /AcroForm /DR /Font, each step a dictionary and
+// /BaseFont a name; absent when neither has it.
+// "appearanceText" is given for a /FreeText with a normal appearance stream
+// (/AP /N, or its state under /AS) that shows text: the first operator that
+// would make PDFium add a text object once a Tf has set a font (Tj, ' and "
+// with a string that is not empty, TJ with a string), in content order, the
+// forms it paints with Do followed depth first (at most 64 deep, a form that
+// paints itself stopped), each form's resources chosen as PDFium chooses
+// them with the page's /Resources as the fallback. Only q and Q, cm, BT, Tm,
+// Tf and the fill colour operators (g, rg, k, cs, sc, scn) are followed.
+// "fontSize" is the Tf size times the vertical scale (the length of the
+// transformed unit y vector) of the text matrix, then the CTM, then the
+// /Matrix of each form, the appearance's own included, and of the CTM each
+// was painted with. "color" is the fill colour in force there, its
+// components as set (1, 3 or 4): [0] when none was set, the space's initial
+// colour after cs, and for sc and scn their 1, 3 or 4 numbers, given only
+// for a gray, RGB or CMYK space (device, calibrated or ICC based). A key is
+// absent when the stream gives no answer (a size that is not finite, a
+// colour in any other space or a pattern); the object is absent when the
+// stream shows no text. Each stream is read once a report, and nothing is
+// kept on the document. An inline image is stepped over by its bytes, to an
+// EI between white space, its colour space not looked up. The walk is
+// bounded: a report spends at most 16 Mi units reading appearances (one a
+// token, 1,024 a form stream read, one each 64 bytes stored) and decodes at
+// most 64 MB from them; one appearance or form stream is stored in at most
+// 2 MB and decodes to at most 1 MB, with no filter or one FlateDecode (a PNG
+// predictor undone), checked before it is decoded and with the inflate
+// stopped at the cap; and one appearance holds at most 1,024 states saved by
+// q at once, its forms' included. A walk that meets a stream past those caps
+// or with another filter, or passes either limit, gives no "appearanceText",
+// and once the report's units or bytes are spent no free text after it
+// does; "appearanceText" is optional, so this is not "truncated".
 char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index);
+
+// The saved data of an annotation Inkbar wrote: its /INKB_Gloss stream,
+// decoded, when that is a stream of at most 8 MB (8,388,608 bytes) decoded.
+// |object_number| and |generation| must name an entry of the page's /Annots
+// written as a reference, the generation that of the object the file holds,
+// as "objectNumber" and "generation" give them. Returns a malloc'd buffer
+// freed with INK_Json_Free and sets |*out_size| to its length; returns NULL
+// and leaves |*out_size| as it was when there is no such annotation or page,
+// |out_size| is NULL, the entry is not a stream, it cannot be decoded or it
+// is larger. A stream with no filter gives its stored bytes; one FlateDecode
+// is inflated to the end of its zlib stream, and a PNG predictor
+// /DecodeParms asks for is undone; any other filter, a chain of filters and a
+// TIFF predictor cannot be decoded. Inflating stops at 8 MB and never holds
+// more. In an encrypted file the stream is decrypted first. The bytes are
+// not checked as text. Never writes to the document.
+uint8_t* INK_Annot_SavedData(FPDF_DOCUMENT doc,
+                             int page_index,
+                             int object_number,
+                             int generation,
+                             int* out_size);
 
 // { "order": [12, 15, 13], "truncated": false }
 // The object numbers of page |page_index|'s annotations in the order the

@@ -17,6 +17,7 @@
 
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
+#include "core/fpdfapi/parser/cpdf_document.h"
 #include "core/fpdfapi/parser/cpdf_number.h"
 #include "core/fpdfapi/parser/cpdf_object.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
@@ -25,6 +26,7 @@
 #include "core/fpdfapi/parser/fpdf_parser_decode.h"
 #include "core/fxcodec/image_predictors.h"
 #include "core/fxcrt/data_vector.h"
+#include "core/fxcrt/fx_extension.h"
 #include "core/fxcrt/span.h"
 #include "inkbar/json.h"
 // Links without a dependency of its own: libembedpdf.a is a complete
@@ -848,6 +850,147 @@ char* Copy(const std::string& text) {
     memcpy(json, text.c_str(), text.size() + 1);
   }
   return json;
+}
+
+namespace {
+
+// Room past compressBound() for a stored stream whose deflate data is laid
+// out less tightly than zlib's (more blocks, a preset dictionary's id).
+constexpr size_t kDeflateMargin = 64 * 1024;
+
+// All that |raw| inflates to, read to the end of the zlib stream; nullopt
+// when it goes bad or ends first, or gives more than |limit| bytes. Never
+// holds more than |limit|.
+std::optional<DataVector<uint8_t>> InflateWhole(
+    pdfium::span<const uint8_t> raw,
+    size_t limit) {
+  Inflater inflater;
+  if (!inflater.started || raw.empty()) {
+    return std::nullopt;
+  }
+  z_stream* z = &inflater.z;
+  z->next_in = const_cast<Bytef*>(raw.data());
+  z->avail_in = static_cast<uInt>(
+      std::min<size_t>(raw.size(), std::numeric_limits<uInt>::max()));
+  DataVector<uint8_t> out(
+      std::min(limit, std::max<size_t>(raw.size(), 2048) * 2));
+  size_t filled = 0;
+  while (true) {
+    if (filled == out.size()) {
+      if (filled == limit) {
+        // Full. The stream must end here, with not one byte more.
+        uint8_t next = 0;
+        z->next_out = &next;
+        z->avail_out = 1;
+        if (inflate(z, Z_NO_FLUSH) == Z_STREAM_END && z->avail_out == 1) {
+          break;
+        }
+        return std::nullopt;
+      }
+      out.resize(std::min(limit, out.size() * 2));
+    }
+    pdfium::span<uint8_t> room = pdfium::span(out).subspan(filled);
+    const uInt asked = static_cast<uInt>(
+        std::min<size_t>(room.size(), std::numeric_limits<uInt>::max()));
+    z->next_out = room.data();
+    z->avail_out = asked;
+    const int result = inflate(z, Z_NO_FLUSH);
+    filled += asked - z->avail_out;
+    if (result == Z_STREAM_END) {
+      break;
+    }
+    if (result != Z_OK) {
+      // Bad data, or the input ran out before the stream ended.
+      return std::nullopt;
+    }
+  }
+  out.resize(filled);
+  return out;
+}
+
+}  // namespace
+
+std::optional<DataVector<uint8_t>> DecodeWhole(const CPDF_Stream* stream,
+                                               size_t limit) {
+  // The stored bytes are what the file holds once PDFium has decrypted them.
+  if (!stream->HasFilter()) {
+    const size_t size = stream->GetRawSize();
+    if (size > limit) {
+      return std::nullopt;
+    }
+    DataVector<uint8_t> bytes(size);
+    if (size > 0 && !stream->ReadRawBlock(bytes, 0)) {
+      return std::nullopt;
+    }
+    return bytes;
+  }
+  std::optional<DecoderArray> decoders = GetDecoderArray(stream->GetDict());
+  if (!decoders.has_value() || decoders.value().size() != 1) {
+    return std::nullopt;
+  }
+  const ByteString& filter = decoders.value().front().first;
+  if (filter != "FlateDecode" && filter != "Fl") {
+    return std::nullopt;
+  }
+  std::optional<fxcodec::DecodeParams> params;
+  if (const CPDF_Dictionary* dict =
+          ToDictionary(decoders.value().front().second.Get())) {
+    params = GetAndCheckDecodeParams(dict);
+    if (!params.has_value()) {
+      return std::nullopt;
+    }
+  }
+  const fxcodec::PredictorType predictor =
+      params.has_value() ? fxcodec::GetPredictor(params.value().predictor)
+                         : fxcodec::PredictorType::kNone;
+  if (predictor == fxcodec::PredictorType::kTiff) {
+    return std::nullopt;
+  }
+  // Deflate grows data it cannot shrink by at most what compressBound()
+  // allows; a stored stream longer than that, with a margin, cannot inflate
+  // to |limit| or less, and is not read.
+  if (stream->GetRawSize() > compressBound(limit) + kDeflateMargin) {
+    return std::nullopt;
+  }
+  auto acc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(stream));
+  acc->LoadAllDataRaw();
+  std::optional<DataVector<uint8_t>> inflated =
+      InflateWhole(acc->GetSpan(), limit);
+  if (!inflated.has_value() || predictor == fxcodec::PredictorType::kNone) {
+    return inflated;
+  }
+  const fxcodec::DecodeParams& p = params.value();
+  fxcodec::DataAndBytesConsumed undone = fxcodec::ApplyPredictor(
+      std::move(inflated.value()), p.predictor, p.colors, p.bits_per_component,
+      p.columns, 0);
+  if (undone.bytes_consumed == FX_INVALID_OFFSET) {
+    return std::nullopt;
+  }
+  return std::move(undone.data);
+}
+
+std::optional<ByteString> BaseFontFor(const CPDF_Document* doc,
+                                      const CPDF_Dictionary* dict,
+                                      const ByteString& resource) {
+  const auto dictionary = [](const CPDF_Dictionary* in, ByteStringView key) {
+    RetainPtr<const CPDF_Object> object =
+        in ? in->GetDirectObjectFor(key) : nullptr;
+    return ToDictionary(std::move(object));
+  };
+  const CPDF_Dictionary* root = doc ? doc->GetRoot() : nullptr;
+  RetainPtr<const CPDF_Dictionary> acro_form = dictionary(root, "AcroForm");
+  for (const CPDF_Dictionary* holder : {dict, acro_form.Get()}) {
+    RetainPtr<const CPDF_Dictionary> dr = dictionary(holder, "DR");
+    RetainPtr<const CPDF_Dictionary> fonts = dictionary(dr.Get(), "Font");
+    RetainPtr<const CPDF_Dictionary> font =
+        dictionary(fonts.Get(), resource.AsStringView());
+    RetainPtr<const CPDF_Object> base =
+        font ? font->GetDirectObjectFor("BaseFont") : nullptr;
+    if (base && base->IsName()) {
+      return base->GetString();
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace inkbar::report
