@@ -12,7 +12,7 @@ assert.ok(pdfPath, 'usage: node inkbar/smoke.mjs <one-page.pdf>')
 
 const exportsUrl = new URL('./out/exports.txt', import.meta.url)
 const names = readFileSync(fileURLToPath(exportsUrl), 'utf8').split('\n').filter(Boolean)
-assert.equal(names.length, 115)
+assert.equal(names.length, 116)
 
 const m = await createModule()
 for (const name of names) {
@@ -5908,6 +5908,45 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       assert.equal(count(removed, '<?xml'), 0, 'the /RC string is still written')
     }
 
+    // INK_Annot_SetFringe writes /RD [1 2 3 4] on the square and the free
+    // text; a full save and an incremental one, each reopened, show it as
+    // their "fringe" with every other entry as it was. A negative value, a
+    // NaN and a NULL handle are refused and write nothing.
+    const [fringed, fringedIncrementally] = withPdf(bytes, (doc) => {
+      const page = m._FPDF_LoadPage(doc, 0)
+      const [boxed, text] = [square, free].map((a) => handleFor(page, a.objectNumber))
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      assert.equal(m._INK_Annot_SetFringe(boxed, -1, 2, 3, 4), -1, `${label}: a negative inset`)
+      assert.equal(m._INK_Annot_SetFringe(text, 1, NaN, 3, 4), -1, `${label}: a NaN inset`)
+      assert.equal(m._INK_Annot_SetFringe(text, 1, 2, Infinity, 4), -1, `${label}: an infinite inset`)
+      assert.equal(m._INK_Annot_SetFringe(0, 1, 2, 3, 4), -1, `${label}: a NULL handle`)
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: a refused fringe wrote something`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: a refused fringe wrote something incrementally`)
+      assert.equal(m._INK_Annot_SetFringe(boxed, 1, 2, 3, 4), 1, `${label}: the square's fringe`)
+      assert.equal(m._INK_Annot_SetFringe(text, 1, 2, 3, 4), 1, `${label}: the free text's fringe`)
+      ;[boxed, text].forEach((a) => m._FPDFPage_CloseAnnot(a))
+      m._FPDF_ClosePage(page)
+      return [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    })
+    appended(fringedIncrementally)
+    for (const [how, saved] of [
+      ['full', fringed],
+      ['incremental', fringedIncrementally],
+    ]) {
+      withPdf(saved, (doc) => {
+        const after = annotsOf(doc, 0)
+        for (const [i, entry] of [
+          [0, square],
+          [1, free],
+        ]) {
+          assert.deepEqual(after[i].fringe, [1, 2, 3, 4], `${label}, ${how} save: the fringe of entry ${i}`)
+          assert.deepEqual(after[i].keys, [...entry.keys, 'RD'].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), `${label}, ${how} save: the keys of entry ${i}`)
+          assert.deepEqual(without(after[i], 'fringe', 'keys'), without(entry, 'fringe', 'keys'), `${label}, ${how} save: the other entries of ${i}`)
+        }
+        assert.deepEqual(after[2], streamed, `${label}, ${how} save: the annotation left alone`)
+      })
+    }
+
     // INK_Annot_MoveToEnd on the first of three: order 2, 3, 1, each object
     // as it was, after a full save and after an incremental one. The last
     // one stays where it is and nothing is written; another page's
@@ -5962,7 +6001,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   // written inline.
   const many = Array.from({ length: 100000 }, (_, i) => `/K${i} 0`).join(' ')
   const note = (popup) => `<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Popup ${popup} >>`
-  const pdf = onePagePdf('', { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 6 0 R 14 0 R 15 0 R]', catalog: '/AcroForm << /Fields [15 0 R] >>' }, [
+  const pdf = onePagePdf('', { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 6 0 R 14 0 R 15 0 R 16 0 R]', catalog: '/AcroForm << /Fields [15 0 R] >>' }, [
     `<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] ${many} >>`,
     '<< /Type /Annot /Subtype /FreeText /Rect [0 0 10 10] /RC 12 0 R >>',
     note('8 0 R'),
@@ -5973,6 +6012,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     '<< /Type /Annot /Subtype /Popup /Rect [0 0 10 10] >>',
     note('<< /Type /Annot /Subtype /Popup /Rect [0 0 10 10] >>'),
     '<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ed) /Rect [0 0 10 10] /XYZ_Custom 1 >>',
+    '<< /Type /Annot /Subtype /Line /Rect [0 0 10 10] /L [0 0 10 10] >>',
   ])
   withPdf(pdf, (doc) => {
     const before = [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
@@ -5984,7 +6024,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     assert.deepEqual(square.keys.slice(0, 4), ['K0', 'K1', 'K10', 'K100'], 'keys in byte order')
     assert.equal(square.truncated, true, 'a cut key list')
     assert.equal(report.truncated, false)
-    assert.equal(report.annots.length, 9)
+    assert.equal(report.annots.length, 10)
     assert.equal(free.richText, undefined, 'an /RC stream past the cap')
     assert.deepEqual(free.keys, ['RC', 'Rect', 'Subtype', 'Type'])
     assert.equal(free.truncated, undefined)
@@ -5997,7 +6037,11 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     // A widget keeps every key, a field's and its own alike.
     const widget = handleFor(page, 15)
     for (const key of ['T', 'FT', 'V', 'XYZ_Custom', 'Missing']) assert.equal(removeKey(widget, key), -1, `removing a widget's /${key}`)
+    assert.equal(m._INK_Annot_SetFringe(widget, 1, 2, 3, 4), -1, "a widget's fringe")
     m._FPDFPage_CloseAnnot(widget)
+    const line = handleFor(page, 16)
+    assert.equal(m._INK_Annot_SetFringe(line, 1, 2, 3, 4), -1, "a line's fringe")
+    m._FPDFPage_CloseAnnot(line)
     // An object listed twice is not moved.
     const listedTwice = handleFor(page, 6)
     assert.equal(m._INK_Annot_MoveToEnd(page, listedTwice), 0, 'an object listed twice')

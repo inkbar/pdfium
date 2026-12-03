@@ -119,6 +119,21 @@ int INK_Annot_SetData(FPDF_ANNOTATION annot,
 // anything else refers to it, and a full save leaves it out otherwise.
 int INK_Annot_RemoveKey(FPDF_ANNOTATION annot, const char* key);
 
+// Writes /RD [left top right bottom] on the annotation, replacing any /RD it
+// had: the insets from /Rect to the box the annotation draws, in the order
+// ISO 32000 gives them (the left, top, right and bottom differences between
+// /Rect and the boundaries of the square, circle, text box or caret). For a
+// FreeText, Square, Circle or Caret only; any other subtype (a widget
+// included), a value that is negative or not finite, or a NULL handle or one
+// whose annotation is gone is refused and nothing is written. Whether the
+// insets fit inside /Rect is the caller's to keep. Returns 1 when written,
+// -1 when refused. Writes nothing else.
+int INK_Annot_SetFringe(FPDF_ANNOTATION annot,
+                        float left,
+                        float top,
+                        float right,
+                        float bottom);
+
 // Moves the annotation's entry to the end of |page|'s /Annots, keeping its
 // object, its object number and every other entry's order; the handle stays
 // valid. Returns 1 on success, also when it is already last (then nothing is

@@ -31,6 +31,7 @@ INK_Appearance_Free
 INK_Annot_SetAppearance
 INK_Annot_SetData
 INK_Annot_RemoveKey
+INK_Annot_SetFringe
 INK_Annot_MoveToEnd
 INK_Annot_Popup
 FPDF_GetPageBoundingBox

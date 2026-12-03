@@ -456,6 +456,42 @@ int INK_Annot_RemoveKey(FPDF_ANNOTATION annot, const char* key) {
   return 1;
 }
 
+int INK_Annot_SetFringe(FPDF_ANNOTATION annot,
+                        float left,
+                        float top,
+                        float right,
+                        float bottom) {
+  ScopedFPDFAnnotationView view(annot);
+  CPDF_AnnotContext* context = view.Get();
+  if (!context) {
+    return -1;
+  }
+  for (const float value : {left, top, right, bottom}) {
+    if (!std::isfinite(value) || value < 0) {
+      return -1;
+    }
+  }
+  // Asked of the dictionary as it is, so a refusal changes nothing.
+  const CPDF_Dictionary* current = context->GetAnnotDict();
+  if (!current) {
+    return -1;
+  }
+  const ByteString subtype = current->GetNameFor("Subtype");
+  if (subtype != "FreeText" && subtype != "Square" && subtype != "Circle" &&
+      subtype != "Caret") {
+    return -1;
+  }
+  RetainPtr<CPDF_Dictionary> dict = context->GetMutableAnnotDict();
+  if (!dict) {
+    return -1;
+  }
+  auto fringe = dict->SetNewFor<CPDF_Array>("RD");
+  for (const float value : {left, top, right, bottom}) {
+    fringe->AppendNew<CPDF_Number>(value);
+  }
+  return 1;
+}
+
 int INK_Annot_MoveToEnd(FPDF_PAGE page, FPDF_ANNOTATION annot) {
   ScopedFPDFPageView view(page);
   CPDF_Page* pdf_page = view.Get();
