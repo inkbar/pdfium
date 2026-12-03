@@ -440,7 +440,9 @@ int INK_Annot_RemoveKey(FPDF_ANNOTATION annot, const char* key) {
   // Asked of the dictionary as it is, so a key that is not there changes
   // nothing, not even which object a layer holds.
   const CPDF_Dictionary* current = context->GetAnnotDict();
-  if (!current) {
+  // A widget is often merged with its field, whose keys (/T, /FT, /V, /Kids
+  // and the rest) it would lose: the call is for markup annotations.
+  if (!current || current->GetNameFor("Subtype") == "Widget") {
     return -1;
   }
   if (!current->KeyExist(name)) {

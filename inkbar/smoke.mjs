@@ -5872,10 +5872,12 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     assert.deepEqual(second[0].keys, ['Contents', 'F', 'NM', 'Popup', 'Rect', 'Subtype', 'Type'])
     for (const entry of [...first, ...second]) assert.equal(entry.truncated, undefined, `${label}: ${JSON.stringify(entry)}`)
 
-    // INK_Annot_RemoveKey takes /RC away; a save and reopen shows it gone and
-    // every other key as it was. The keys an annotation cannot lose are
-    // refused.
-    const removed = withPdf(bytes, (doc) => {
+    // INK_Annot_RemoveKey takes /RC away; a full save and an incremental one,
+    // each reopened, show it gone and every other key as it was. The keys an
+    // annotation cannot lose are refused.
+    // An incremental save keeps the original bytes and appends to them.
+    const appended = (saved) => assert.ok(saved.length > bytes.length && saved.subarray(0, bytes.length).equals(bytes), `${label}: the incremental save does not start with the original file`)
+    const [removed, removedIncrementally] = withPdf(bytes, (doc) => {
       const page = m._FPDF_LoadPage(doc, 0)
       const annot = handleFor(page, free.objectNumber)
       assert.equal(removeKey(annot, 'RC'), 1, `${label}: /RC removed`)
@@ -5886,31 +5888,41 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       assert.equal(withStrings(['RC'], (k) => m._INK_Annot_RemoveKey(0, k)), -1)
       m._FPDFPage_CloseAnnot(annot)
       m._FPDF_ClosePage(page)
-      return saveWith(doc, NO_INCREMENTAL)
+      return [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
     })
-    withPdf(removed, (doc) => {
-      const after = annotsOf(doc, 0)
-      assert.deepEqual(after[1].keys, free.keys.filter((key) => key !== 'RC'), `${label}: the keys after the removal`)
-      assert.equal(after[1].richText, undefined)
-      assert.deepEqual(without(after[1], 'keys'), without(free, 'keys', 'richText'), `${label}: the free text's other entries`)
-      assert.deepEqual([after[0], after[2]], [square, streamed], `${label}: the other annotations`)
-    })
+    appended(removedIncrementally)
+    for (const [how, saved] of [
+      ['full', removed],
+      ['incremental', removedIncrementally],
+    ]) {
+      withPdf(saved, (doc) => {
+        const after = annotsOf(doc, 0)
+        assert.deepEqual(after[1].keys, free.keys.filter((key) => key !== 'RC'), `${label}, ${how} save: the keys after the removal`)
+        assert.equal(after[1].richText, undefined)
+        assert.deepEqual(without(after[1], 'keys'), without(free, 'keys', 'richText'), `${label}, ${how} save: the free text's other entries`)
+        assert.deepEqual([after[0], after[2]], [square, streamed], `${label}, ${how} save: the other annotations`)
+      })
+    }
     if (!isEncrypted) {
       assert.equal(count(removed, '/DS(font: Helvetica 12pt; color: #000000)'), 1, '/DS as it was')
       assert.equal(count(removed, '<?xml'), 0, 'the /RC string is still written')
     }
 
     // INK_Annot_MoveToEnd on the first of three: order 2, 3, 1, each object
-    // as it was. The last one stays where it is; another page's annotation
-    // is refused.
+    // as it was, after a full save and after an incremental one. The last
+    // one stays where it is and nothing is written; another page's
+    // annotation is refused.
     const numbers = first.map((a) => a.objectNumber)
-    const moved = withPdf(bytes, (doc) => {
+    const [moved, movedIncrementally] = withPdf(bytes, (doc) => {
       const page = m._FPDF_LoadPage(doc, 0)
       const handles = numbers.map((n) => handleFor(page, n))
       assert.equal(m._INK_Annot_MoveToEnd(page, handles[0]), 1, `${label}: moved`)
       assert.deepEqual(annotsOf(doc, 0).map((a) => a.objectNumber), [numbers[1], numbers[2], numbers[0]])
+      const beforeSecond = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
       assert.equal(m._INK_Annot_MoveToEnd(page, handles[0]), 1, `${label}: already last`)
       assert.deepEqual(annotsOf(doc, 0).map((a) => a.objectNumber), [numbers[1], numbers[2], numbers[0]])
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), beforeSecond[0]), `${label}: a move of the last one wrote something`)
+      assert.ok(sameSave(saveWith(doc, 1), beforeSecond[1]), `${label}: a move of the last one wrote something incrementally`)
       // The handles still name their annotations.
       assert.deepEqual(handles.map((h) => m._EPDFAnnot_GetObjectNumber(h)), numbers)
       const otherPage = m._FPDF_LoadPage(doc, 1)
@@ -5922,14 +5934,20 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       m._FPDF_ClosePage(otherPage)
       handles.forEach((h) => m._FPDFPage_CloseAnnot(h))
       m._FPDF_ClosePage(page)
-      return saveWith(doc, NO_INCREMENTAL)
+      return [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
     })
-    withPdf(moved, (doc) => {
-      const after = annotsOf(doc, 0)
-      assert.deepEqual(after.map((a) => a.objectNumber), [numbers[1], numbers[2], numbers[0]], `${label}: the order after a reopen`)
-      assert.deepEqual(after.map((a) => without(a)), [free, streamed, square].map((a) => without(a)), `${label}: the entries after a reopen`)
-      assert.deepEqual(annotsOf(doc, 1), second, `${label}: the other page`)
-    })
+    appended(movedIncrementally)
+    for (const [how, saved] of [
+      ['full', moved],
+      ['incremental', movedIncrementally],
+    ]) {
+      withPdf(saved, (doc) => {
+        const after = annotsOf(doc, 0)
+        assert.deepEqual(after.map((a) => a.objectNumber), [numbers[1], numbers[2], numbers[0]], `${label}, ${how} save: the order after a reopen`)
+        assert.deepEqual(after.map((a) => without(a)), [free, streamed, square].map((a) => without(a)), `${label}, ${how} save: the entries after a reopen`)
+        assert.deepEqual(annotsOf(doc, 1), second, `${label}, ${how} save: the other page`)
+      })
+    }
     reports.push([first, second])
   }
   // The encrypted twin reports the same, object numbers aside.
@@ -5944,7 +5962,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   // written inline.
   const many = Array.from({ length: 100000 }, (_, i) => `/K${i} 0`).join(' ')
   const note = (popup) => `<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Popup ${popup} >>`
-  const pdf = onePagePdf('', { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 6 0 R 14 0 R]' }, [
+  const pdf = onePagePdf('', { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 6 0 R 14 0 R 15 0 R]', catalog: '/AcroForm << /Fields [15 0 R] >>' }, [
     `<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] ${many} >>`,
     '<< /Type /Annot /Subtype /FreeText /Rect [0 0 10 10] /RC 12 0 R >>',
     note('8 0 R'),
@@ -5954,6 +5972,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     streamObject('', ' '.repeat(2 * 1024 * 1024)),
     '<< /Type /Annot /Subtype /Popup /Rect [0 0 10 10] >>',
     note('<< /Type /Annot /Subtype /Popup /Rect [0 0 10 10] >>'),
+    '<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ed) /Rect [0 0 10 10] /XYZ_Custom 1 >>',
   ])
   withPdf(pdf, (doc) => {
     const before = [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
@@ -5965,7 +5984,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     assert.deepEqual(square.keys.slice(0, 4), ['K0', 'K1', 'K10', 'K100'], 'keys in byte order')
     assert.equal(square.truncated, true, 'a cut key list')
     assert.equal(report.truncated, false)
-    assert.equal(report.annots.length, 8)
+    assert.equal(report.annots.length, 9)
     assert.equal(free.richText, undefined, 'an /RC stream past the cap')
     assert.deepEqual(free.keys, ['RC', 'Rect', 'Subtype', 'Type'])
     assert.equal(free.truncated, undefined)
@@ -5975,6 +5994,10 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       assert.equal(m._INK_Annot_Popup(page, annot), 0, `the /Popup of ${number}`)
       m._FPDFPage_CloseAnnot(annot)
     }
+    // A widget keeps every key, a field's and its own alike.
+    const widget = handleFor(page, 15)
+    for (const key of ['T', 'FT', 'V', 'XYZ_Custom', 'Missing']) assert.equal(removeKey(widget, key), -1, `removing a widget's /${key}`)
+    m._FPDFPage_CloseAnnot(widget)
     // An object listed twice is not moved.
     const listedTwice = handleFor(page, 6)
     assert.equal(m._INK_Annot_MoveToEnd(page, listedTwice), 0, 'an object listed twice')

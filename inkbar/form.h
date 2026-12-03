@@ -138,10 +138,15 @@ extern "C" {
 // inherited, is the name Sig and whose own /V or own /Lock is a dictionary:
 // "field" its full name, "signature" and "lock" as the field's own
 // "signature" and "lock" give them, each present when the file has it; the
-// field's entry in "fields" keeps both. A form refused as "tooLarge" gives
-// the signature fields among the first 50,000 dictionaries of the walk
-// "groups" describes, named by their full names. An entry the budget cut has
-// "truncated": true and ends the list.
+// field's entry in "fields" keeps both. On a form that loads, the entries
+// are PDFium's fields: a second dictionary merged under the same full name
+// adds no signature or /Lock of its own (only the first dictionary's are
+// read). A form refused as "tooLarge" gives every dictionary of the walk
+// "groups" describes that qualifies, named by its full name, so there the
+// same file can list such a second dictionary too; and the walk stops at
+// 50,000 dictionaries, so signatures past them are missing and a caller must
+// not take the list as complete when "tooLarge" is set ("truncated" does not
+// say so). An entry the budget cut has "truncated": true and ends the list.
 //
 // A field: "name" its full name; "objectNumber" and "generation" absent for
 // a direct dictionary; "kind" PDFium's reading of /FT and /Ff; "flags" /Ff,

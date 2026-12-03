@@ -105,11 +105,14 @@ int INK_Annot_SetData(FPDF_ANNOTATION annot,
                       size_t len);
 
 // Removes |key| (a name's bytes, without the slash) from the annotation's own
-// dictionary. Returns 1 when it was there, 0 when it was not (nothing is
-// changed), and -1 on bad input: a NULL handle or one whose annotation is
-// gone, a NULL or empty key, or one of the keys an annotation cannot lose:
-// /Type, /Subtype, /Rect (without them it is no annotation), /P (its page)
-// and /Parent (a pop-up's parent, a widget's field). Removing /AP removes
+// dictionary. It is for markup annotations: a widget (/Subtype /Widget) is
+// refused whatever the key, since a widget merged with its field would lose
+// the field's /T, /FT, /Kids, /V, /DV, /Ff or /Opt. Returns 1 when the key
+// was there, 0 when it was not (nothing is changed), and -1 on bad input: a
+// NULL handle or one whose annotation is gone, a widget, a NULL or empty
+// key, or one of the keys an annotation cannot lose: /Type, /Subtype, /Rect
+// (without them it is no annotation), /P (its page) and /Parent (a pop-up's
+// parent). Removing /AP removes
 // every appearance; to drop only the rollover and down appearances, install
 // a normal one with INK_Annot_SetAppearance, which replaces the whole /AP.
 // Nothing else is touched: the value removed stays in the document while
@@ -123,7 +126,9 @@ int INK_Annot_RemoveKey(FPDF_ANNOTATION annot, const char* key);
 // in /Annots (it has no object of its own), or is listed there more than
 // once. Places in /Annots after the old one move down by one, so a caller
 // holding places (INK_Annot_Draw's |annot_index|, a report's "index") reads
-// the page again. PDFium keeps no list of a page's annotations to go stale:
+// the page again. When pages share one indirect /Annots array, the move
+// reorders it for every page that uses it, and the places on those pages
+// shift too. PDFium keeps no list of a page's annotations to go stale:
 // a render lists them afresh, and one under way (INK_Render_Start) has
 // already listed them.
 int INK_Annot_MoveToEnd(FPDF_PAGE page, FPDF_ANNOTATION annot);
