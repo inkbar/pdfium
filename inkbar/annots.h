@@ -61,6 +61,8 @@ extern "C" {
 //     "fringe": [l, t, r, b], "lineEnding": "OpenArrow",
 //     "defaultAppearanceFont": "Helvetica",
 //     "appearanceText": { "fontSize": 12, "color": [0.5] },
+//     "appearanceAlpha": { "fill": [0.5], "stroke": [1] },
+//     "appearanceBlend": ["Multiply"], "defaultStyle": Text,
 //     "richText": Text, "keys": ["Contents", "F", "Rect", "Subtype"],
 //     "truncated": true } ],
 //   "truncated": false }
@@ -140,6 +142,19 @@ extern "C" {
 // or with another filter, or passes either limit, gives no "appearanceText",
 // and once the report's units or bytes are spent no free text after it
 // does; "appearanceText" is optional, so this is not "truncated".
+// "appearanceAlpha" and "appearanceBlend" are read when /AP /N is a stream
+// (an appearance of one state): from that stream's own /Resources /ExtGState
+// only, each entry resolved when it is a reference, without parsing any
+// content and loading no font. A form XObject the appearance paints is not
+// entered, so a graphics state set inside a nested form is not seen.
+// "appearanceAlpha" gives the distinct /ca ("fill") and /CA ("stroke")
+// numbers, finite ones only, each list in ascending order (one of them may
+// be empty); "appearanceBlend" the distinct /BM names (an array gives its
+// first entry when that is a name), in byte order. Each is absent when no
+// entry sets it. At most 64 /ExtGState entries are read and 16 values kept
+// in each list; past either the entry has "truncated": true.
+// "defaultStyle" is /DS, the default style string, as Text when it is a text
+// string; another type leaves it out and "keys" still lists DS.
 // "keys" is given for every entry: the names of the dictionary's own keys
 // (not those of /AP or any dictionary inside it), written as other names
 // are, in byte order (PDFium's parser keeps a dictionary sorted by key, a key

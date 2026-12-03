@@ -5824,7 +5824,8 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   // annotation-update.pdf: page 0 holds a square with a key the fork knows
   // nothing about (/XYZ_Custom), a free text whose /RC is a string and one
   // whose /RC is a Flate stream; page 1 a note with a pop-up, the pop-up and
-  // a note without one; page 2 values of /Rotate and /RT. annotation-update-encrypted.pdf is the same file
+  // a note without one; page 2 values of /Rotate and /RT; page 3 /DS and
+  // appearance graphics states. annotation-update-encrypted.pdf is the same file
   // AES-256 encrypted by qpdf, with an empty user password; qpdf numbered its
   // objects afresh, so object numbers come from the report.
   const richText =
@@ -6012,6 +6013,35 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
         `${label}: rotation and reply type`,
       )
       for (const entry of entries) assert.equal(entry.truncated, undefined, `${label}: ${JSON.stringify(entry)}`)
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
+    })
+  }
+  // Page 3: /DS as a string and as a number; appearances whose own
+  // /ExtGState sets /ca, /CA and /BM, has none, is written indirectly (its
+  // /BM an array), sits only in a form the appearance paints (not entered),
+  // and has 65 entries (cut at 64). The report writes nothing.
+  for (const [label, bytes, isEncrypted] of [
+    ['plain', plain, false],
+    ['AES-256', encrypted, true],
+  ]) {
+    withPdf(bytes, (doc) => {
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      const entries = annotsOf(doc, 3)
+      assert.deepEqual(
+        entries.map((a) => [a.defaultStyle, a.appearanceAlpha, a.appearanceBlend, a.truncated]),
+        [
+          ['font: bold 12pt Helvetica', undefined, undefined, undefined],
+          [undefined, undefined, undefined, undefined],
+          [undefined, { fill: [0.5], stroke: [1] }, ['Multiply'], undefined],
+          [undefined, undefined, undefined, undefined],
+          [undefined, { fill: [0.25], stroke: [] }, ['Screen'], undefined],
+          [undefined, undefined, undefined, undefined],
+          [undefined, { fill: [0.5], stroke: [] }, undefined, true],
+        ],
+        `${label}: default style and graphics states`,
+      )
+      assert.ok(entries[1].keys.includes('DS'), `${label}: /DS 5 is still a key`)
       if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
       assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
     })

@@ -143,6 +143,10 @@ constexpr size_t kMaxOperands = 16;
 
 // The most key names an entry lists.
 constexpr size_t kMaxKeys = 256;
+// The most /ExtGState entries read for one appearance, and the most distinct
+// values given in each of "appearanceAlpha"'s lists and "appearanceBlend".
+constexpr size_t kMaxGraphicsStates = 64;
+constexpr size_t kMaxStateValues = 16;
 // The work one report may spend reading /RC streams: each is charged its
 // stored bytes, at most 2 MB (the most the bounded decode reads for a 1 MB
 // cap), and what it decodes to, or the whole 1 MB cap when it did not decode
@@ -713,6 +717,126 @@ void AppendRichText(std::string* out,
       kMaxTextBytes, budget, cut);
 }
 
+// ,"appearanceAlpha":{ "fill": [...], "stroke": [...] } and
+// ,"appearanceBlend":[...]: the distinct /ca, /CA and /BM values of the
+// /ExtGState dictionaries in the own /Resources of the annotation's /AP /N
+// when that is a stream, each list in ascending or byte order. Forms the
+// appearance paints are not entered, and no content is parsed. At most
+// kMaxGraphicsStates entries are read and kMaxStateValues values kept in each
+// list; past either |*cut| is set. Each key is absent when it has nothing.
+void AppendGraphicsStates(std::string* out,
+                          const CPDF_Dictionary* annot,
+                          Budget* budget,
+                          bool* cut) {
+  RetainPtr<const CPDF_Object> ap_object = EntryFor(annot, "AP");
+  const CPDF_Dictionary* ap = ap_object ? ap_object->AsDictionary() : nullptr;
+  RetainPtr<const CPDF_Object> normal = EntryFor(ap, "N");
+  const CPDF_Stream* stream = normal ? normal->AsStream() : nullptr;
+  if (!stream) {
+    return;
+  }
+  RetainPtr<const CPDF_Dictionary> stream_dict = stream->GetDict();
+  RetainPtr<const CPDF_Object> resources_object =
+      EntryFor(stream_dict.Get(), "Resources");
+  const CPDF_Dictionary* resources =
+      resources_object ? resources_object->AsDictionary() : nullptr;
+  RetainPtr<const CPDF_Object> states_object =
+      EntryFor(resources, "ExtGState");
+  const CPDF_Dictionary* states =
+      states_object ? states_object->AsDictionary() : nullptr;
+  if (!states) {
+    return;
+  }
+  std::set<float> fill;
+  std::set<float> stroke;
+  std::set<ByteString> blend;
+  const auto add_number = [cut](std::set<float>* values,
+                                const CPDF_Object* object) {
+    const CPDF_Number* number = ToNumber(object);
+    if (!number || !std::isfinite(number->GetNumber())) {
+      return;
+    }
+    if (values->size() == kMaxStateValues &&
+        !values->count(number->GetNumber())) {
+      *cut = true;
+      return;
+    }
+    values->insert(number->GetNumber());
+  };
+  size_t read = 0;
+  CPDF_DictionaryLocker locker(states);
+  for (const auto& item : locker) {
+    if (read == kMaxGraphicsStates) {
+      *cut = true;
+      break;
+    }
+    ++read;
+    RetainPtr<const CPDF_Object> state_object =
+        item.second ? item.second->GetDirect() : nullptr;
+    const CPDF_Dictionary* state =
+        state_object ? state_object->AsDictionary() : nullptr;
+    if (!state) {
+      continue;
+    }
+    add_number(&fill, EntryFor(state, "ca").Get());
+    add_number(&stroke, EntryFor(state, "CA").Get());
+    RetainPtr<const CPDF_Object> bm = EntryFor(state, "BM");
+    if (bm && bm->IsArray()) {
+      bm = bm->AsArray()->GetDirectObjectAt(0);
+    }
+    if (bm && bm->IsName()) {
+      if (blend.size() == kMaxStateValues && !blend.count(bm->GetString())) {
+        *cut = true;
+      } else {
+        blend.insert(bm->GetString());
+      }
+    }
+  }
+  const auto append_numbers = [out](const std::set<float>& values) {
+    out->push_back('[');
+    bool first = true;
+    for (const float value : values) {
+      if (!first) {
+        out->push_back(',');
+      }
+      first = false;
+      inkbar::json::AppendShortestNumber(out, value);
+    }
+    out->push_back(']');
+  };
+  if (!fill.empty() || !stroke.empty()) {
+    // The keys and at most 32 numbers.
+    if (!budget->Take(kItemCost + (fill.size() + stroke.size()) * 16)) {
+      *cut = true;
+      return;
+    }
+    AppendNextKey(out, "appearanceAlpha");
+    out->push_back('{');
+    AppendKey(out, "fill");
+    append_numbers(fill);
+    AppendNextKey(out, "stroke");
+    append_numbers(stroke);
+    out->push_back('}');
+  }
+  if (!blend.empty()) {
+    if (!budget->Take(kItemCost)) {
+      *cut = true;
+      return;
+    }
+    AppendNextKey(out, "appearanceBlend");
+    out->push_back('[');
+    bool first = true;
+    for (const ByteString& name : blend) {
+      if (!first) {
+        out->push_back(',');
+      }
+      first = false;
+      AppendFileName(out, name, budget, cut);
+    }
+    out->push_back(']');
+  }
+}
+
 // Writes as much of the entry as |budget| allows, and says "truncated" when
 // it cut anything.
 void AppendAnnot(std::string* out,
@@ -828,6 +952,8 @@ void AppendAnnot(std::string* out,
   AppendNameFor(out, annot, "LE", "lineEnding", budget, &cut);
   AppendDefaultAppearanceFont(out, context->doc, annot, budget, &cut);
   AppendAppearanceText(out, context, annot, budget, &cut);
+  AppendGraphicsStates(out, annot, budget, &cut);
+  AppendTextFor(out, annot, "DS", "defaultStyle", budget, &cut);
   AppendRichText(out, context, annot, budget, &cut);
   AppendKeys(out, annot, budget, &cut);
   if (cut) {
