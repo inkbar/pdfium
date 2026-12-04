@@ -6516,6 +6516,53 @@ function savedIds(doc, encrypted = false) {
     const heapBefore = m.HEAPU8.length
     assert.deepEqual(timed('40 nested forms with a 1 MB array each', pdfOf([nestedArrays], freeText), 5000).map(all), [[helvetica([105, 105]), undefined, undefined, undefined, true, undefined]], 'arrays ahead of Do, 40 deep')
     assert.ok(m.HEAPU8.length - heapBefore < 400 * 1024 * 1024, `the heap grew by ${Math.round((m.HEAPU8.length - heapBefore) / 1048576)} MB`)
+
+    // A text string is read as text 2 MB + 4 bytes deep, ending between
+    // characters and outside a language escape, and a string that escapes
+    // empty is counted by what was read: 2,000 annotations that share one
+    // made of escapes alone end the report early instead of each decoding
+    // all of it.
+    const emptied = `(\xfe\xff${'\x00\x1b'.repeat(2 * 1024 * 1024)})`
+    const sharedText = onePagePdf('', { page: `/Annots [${refs(7)}]` }, [emptied, ...Array.from({ length: many }, () => bare('/Contents 6 0 R /T 6 0 R /OverlayText 6 0 R /CreationDate 6 0 R /M 6 0 R /DS 6 0 R /RC 6 0 R'))])
+    withPdf(sharedText, (doc) => {
+      const before = saveWith(doc, NO_INCREMENTAL)
+      const started = Date.now()
+      const { annots, truncated } = takeJson(m._INK_Annots_Page(doc, 0))
+      const took = Date.now() - started
+      if (process.env.SMOKE_TIMINGS) console.log(`2,000 annotations that share a 4 MB text of escapes: ${took} ms, ${annots.length} entries`)
+      assert.ok(took < 1500, `the report took ${took} ms`)
+      assert.equal(truncated, true, 'text of escapes spends the budget')
+      assert.ok(annots.length > 0 && annots.length < 20, `${annots.length} entries`)
+      assert.deepEqual([annots[0].contents, annots[0].author, annots[0].truncated], ['', '', true])
+      assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before), 'the annotation report changed what a save writes')
+    })
+    const cap = 2 * 1024 * 1024 + 4
+    const pairs = (bytes) => '\x00\x1b\x00\x1b'.repeat(bytes / 4)
+    const edges = onePagePdf('', { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R]' }, [
+      // Exactly the cap: read whole.
+      bare(`/Contents (\xfe\xff\x00A\x00\x1b\x00e\x00\x1b${pairs(cap - 12)}\x00B)`),
+      // Two bytes more: the last character is not read.
+      bare(`/Contents (\xfe\xff\x00A\x00\x1b\x00e\x00\x1b${pairs(cap - 12)}\x00B\x00C)`),
+      // A surrogate pair across the cap is left out whole.
+      bare(`/Contents (\xfe\xff\x00A\x00\x1b\x00e\x00\x1b${pairs(cap - 12)}\xd8\x3d\xde\x00\x00Z)`),
+      // So is a UTF-8 sequence.
+      bare(`/Contents (\xef\xbb\xbfAB${'\x1b\x1b'.repeat((cap - 6) / 2)}\xc3\xa9Z)`),
+      // And an escape that is still open at the cap, from where it opens.
+      bare(`/Contents (\xfe\xff\x00A\x00\x1b${'\x00e'.repeat(cap / 2)}\x00\x1b\x00Z)`),
+      bare(`/Contents (\xef\xbb\xbfA\x1b${'e'.repeat(cap)}\x1bZ)`),
+    ])
+    assert.deepEqual(
+      entriesOf(edges).map((a) => [a.contents, a.truncated]),
+      [
+        ['AB', undefined],
+        ['AB', true],
+        ['A', true],
+        ['AB', true],
+        ['A', true],
+        ['A', true],
+      ],
+      'text at and past the bytes read',
+    )
   }
 
   // A free text whose forms fan out past the report's work gives no text
