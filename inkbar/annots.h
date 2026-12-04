@@ -115,7 +115,9 @@ extern "C" {
 // when the annotation has no /DA text string of its own, read as PDFium's
 // CPDF_DefaultAppearance reads /DA: the font's entry in the annotation's own
 // /DR /Font, else in /AcroForm /DR /Font, each step a dictionary and
-// /BaseFont a name; absent when neither has it.
+// /BaseFont a name; absent when neither has it. A /DA longer than 4,096
+// bytes is not read: it gives no font and the entry has "truncated": true.
+// /AcroForm's /DA is read once a report.
 // "appearanceText" is given for a /FreeText with a normal appearance stream
 // (/AP /N, or its state under /AS) that shows text: the first operator that
 // would make PDFium add a text object once a font is set (Tj, ' and " with
@@ -249,7 +251,8 @@ extern "C" {
 // bounded: a report spends at most 16 Mi units reading appearances (one a
 // token, 1,024 a form stream read, one each 64 bytes stored, 4 each
 // resource dictionary looked for and each entry read from one, see below)
-// and decodes at most 64 MB from them; one appearance or form stream is
+// and decodes at most 64 MB from them, a stream that does not decode within
+// its cap counted as the whole cap; one appearance or form stream is
 // stored in at most 2 MB and decodes to at most 1 MB, with no filter or one
 // FlateDecode (a PNG predictor undone), checked before it is decoded and
 // with the inflate stopped at the cap; and one appearance holds at most
@@ -319,7 +322,11 @@ extern "C" {
 // UTF-8 text (PDFium's decoding), so this is how a caller knows that
 // writing the text back would drop them. PDFium leaves PDFDocEncoding text
 // as it is, where the byte 0x1B reads as U+02D9, and the key still names
-// the string. Absent when no such string holds one.
+// the string. Absent when no such string holds one. The first 1 MB of a
+// string is scanned, as much as the report writes of any text, and a report
+// scans at most 64 MB over all its annotations. A longer string with no
+// escape in its first 1 MB, and a string met once the 64 MB are spent, give
+// the entry "truncated": true, as an escape may have gone unseen.
 // "keys" is given for every entry: the names of the dictionary's own keys
 // (not those of /AP or any dictionary inside it), written as other names
 // are, in byte order (PDFium's parser keeps a dictionary sorted by key, a key
