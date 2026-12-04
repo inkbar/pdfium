@@ -139,6 +139,12 @@ constexpr size_t kInlineImageWork = 16;
 // read the same bytes over and over. A real image's dictionary is some 100
 // bytes. Once the bytes are spent a walk that meets a BI stops.
 constexpr size_t kMaxLookaheadBytes = 4 * 1024 * 1024;
+// The longest /DA read for the font it names. A real one is under 100
+// bytes; a longer one gives no font and cuts the entry.
+constexpr size_t kMaxDefaultAppearanceBytes = 4096;
+// The most bytes one report may scan for language escapes, over all the
+// text strings of its annotations, at most kMaxTextBytes of each.
+constexpr size_t kMaxEscapeScanBytes = 64 * 1024 * 1024;
 // The most graphics states q may hold saved at once over the whole walk of
 // one appearance, the forms it paints included; a real appearance nests a
 // handful. Past it the walk stops and gives no style.
@@ -245,6 +251,14 @@ struct Context {
   size_t style_work = kMaxStyleWork;
   size_t style_decode = kMaxStyleDecodeBytes;
   size_t style_lookahead = kMaxLookaheadBytes;
+  // What is left of kMaxEscapeScanBytes.
+  size_t escape_scan = kMaxEscapeScanBytes;
+  // The font /AcroForm's /DA names, read once a report: whether it was
+  // read, the name (empty when there is none), and whether the string was
+  // too long to read.
+  bool form_da_read = false;
+  ByteString form_da_font;
+  bool form_da_long = false;
   // What is left of kMaxRichTextDecodeBytes.
   size_t rich_text_decode = kMaxRichTextDecodeBytes;
 };
@@ -1914,29 +1928,56 @@ void AppendAppearanceStyle(std::string* out,
 // /DA names in its first Tf (/AcroForm's /DA when it has none of its own),
 // through its /DR, then /AcroForm's.
 void AppendDefaultAppearanceFont(std::string* out,
-                                 CPDF_Document* doc,
+                                 Context* context,
                                  const CPDF_Dictionary* annot,
                                  Budget* budget,
                                  bool* cut) {
-  RetainPtr<const CPDF_Object> da = EntryFor(annot, "DA");
-  if (!da || !da->IsString()) {
-    const CPDF_Dictionary* root = doc->GetRoot();
-    RetainPtr<const CPDF_Object> acro_form =
-        root ? EntryFor(root, "AcroForm") : nullptr;
-    da = acro_form && acro_form->IsDictionary()
-             ? EntryFor(acro_form->AsDictionary(), "DA")
-             : nullptr;
-    if (!da || !da->IsString()) {
-      return;
+  // The font the string |da| names in its first Tf; empty when it names
+  // none, and when it is longer than kMaxDefaultAppearanceBytes, which sets
+  // |*too_long|: the string is not read then.
+  const auto font_of = [](const ByteString& da, bool* too_long) {
+    if (da.GetLength() > kMaxDefaultAppearanceBytes) {
+      *too_long = true;
+      return ByteString();
     }
+    std::optional<CPDF_DefaultAppearance::FontNameAndSize> font =
+        CPDF_DefaultAppearance(da).GetFont();
+    return font.has_value() ? font->name : ByteString();
+  };
+  ByteString name;
+  RetainPtr<const CPDF_Object> da = EntryFor(annot, "DA");
+  if (da && da->IsString()) {
+    bool too_long = false;
+    name = font_of(da->GetString(), &too_long);
+    if (too_long) {
+      *cut = true;
+    }
+  } else {
+    // /AcroForm's is the same for every annotation: read once a report.
+    if (!context->form_da_read) {
+      context->form_da_read = true;
+      const CPDF_Dictionary* root = context->doc->GetRoot();
+      RetainPtr<const CPDF_Object> acro_form =
+          root ? EntryFor(root, "AcroForm") : nullptr;
+      RetainPtr<const CPDF_Object> form_da =
+          acro_form && acro_form->IsDictionary()
+              ? EntryFor(acro_form->AsDictionary(), "DA")
+              : nullptr;
+      if (form_da && form_da->IsString()) {
+        context->form_da_font =
+            font_of(form_da->GetString(), &context->form_da_long);
+      }
+    }
+    if (context->form_da_long) {
+      *cut = true;
+    }
+    name = context->form_da_font;
   }
-  std::optional<CPDF_DefaultAppearance::FontNameAndSize> font =
-      CPDF_DefaultAppearance(da->GetString()).GetFont();
-  if (!font.has_value() || font->name.IsEmpty()) {
+  if (name.IsEmpty()) {
     return;
   }
   std::optional<ByteString> base =
-      inkbar::report::BaseFontFor(doc, annot, font->name);
+      inkbar::report::BaseFontFor(context->doc, annot, name);
   if (base.has_value()) {
     AppendNextKey(out, "defaultAppearanceFont");
     AppendFileName(out, base.value(), budget, cut);
@@ -2104,8 +2145,7 @@ void AppendGraphicsStates(std::string* out,
 // 7.9.2.2), which PDFium's decoding takes out: in UTF-16 with a byte order
 // mark, a code unit U+001B; in UTF-8 with one, or in PDFDocEncoding, a byte
 // 0x1B. The code that follows is not read.
-bool HasLanguageEscape(const ByteString& bytes) {
-  const pdfium::span<const uint8_t> data = bytes.unsigned_span();
+bool HasLanguageEscape(pdfium::span<const uint8_t> data) {
   const bool big = data.size() >= 2 && data[0] == 0xFE && data[1] == 0xFF;
   const bool little = data.size() >= 2 && data[0] == 0xFF && data[1] == 0xFE;
   if (big || little) {
@@ -2124,14 +2164,32 @@ bool HasLanguageEscape(const ByteString& bytes) {
 // /T, /Subj, /RC and /DS hold a language escape, in that order; absent when
 // none does.
 void AppendTextEscapes(std::string* out,
+                       Context* context,
                        const CPDF_Dictionary* annot,
                        Budget* budget,
                        bool* cut) {
   std::string names;
   for (const char* key : {"Contents", "T", "Subj", "RC", "DS"}) {
     RetainPtr<const CPDF_Object> value = EntryFor(annot, key);
-    if (!value || !value->IsString() ||
-        !HasLanguageEscape(value->GetString())) {
+    if (!value || !value->IsString()) {
+      continue;
+    }
+    // The first kMaxTextBytes of a string are scanned, as much as the report
+    // writes of any text, and taken from the report's allowance. A longer
+    // string with no escape there, and one met once the allowance is spent,
+    // cut the entry: an escape may have gone unseen.
+    const ByteString bytes = value->GetString();
+    const size_t scanned = std::min<size_t>(bytes.GetLength(), kMaxTextBytes);
+    if (scanned > context->escape_scan) {
+      context->escape_scan = 0;
+      *cut = true;
+      continue;
+    }
+    context->escape_scan -= scanned;
+    if (!HasLanguageEscape(bytes.unsigned_span().first(scanned))) {
+      if (scanned < bytes.GetLength()) {
+        *cut = true;
+      }
       continue;
     }
     if (!names.empty()) {
@@ -2267,11 +2325,11 @@ void AppendAnnot(std::string* out,
   AppendNumbersFor(out, annot, "CL", "callout", budget, &cut);
   AppendNumbersFor(out, annot, "RD", "fringe", budget, &cut);
   AppendNameFor(out, annot, "LE", "lineEnding", budget, &cut);
-  AppendDefaultAppearanceFont(out, context->doc, annot, budget, &cut);
+  AppendDefaultAppearanceFont(out, context, annot, budget, &cut);
   AppendAppearanceStyle(out, context, annot, budget, &cut);
   AppendGraphicsStates(out, context, annot, budget, &cut);
   AppendTextFor(out, annot, "DS", "defaultStyle", budget, &cut);
-  AppendTextEscapes(out, annot, budget, &cut);
+  AppendTextEscapes(out, context, annot, budget, &cut);
   AppendRichText(out, context, annot, budget, &cut);
   AppendKeys(out, annot, budget, &cut);
   if (cut) {
