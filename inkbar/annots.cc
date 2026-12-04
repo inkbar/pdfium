@@ -1143,13 +1143,18 @@ class AppearanceReader {
         path_run = false;
       }
       if (op == "Do") {
+        // The operands are let go before the form is read, so the objects
+        // they hold are not kept at every depth. |last| is not used after
+        // this.
+        const ByteString form_name = StringOf(last);
+        operands.clear();
         RetainPtr<const CPDF_Dictionary> xobjects =
             CPDF_Form::ChooseResourcesOfType(resources, page_resources_,
                                              "XObject");
-        RetainPtr<const CPDF_Stream> form =
-            xobjects ? ToStream(xobjects->GetDirectObjectFor(
-                           StringOf(last).AsStringView()))
+        RetainPtr<const CPDF_Object> named =
+            xobjects ? xobjects->GetDirectObjectFor(form_name.AsStringView())
                      : nullptr;
+        RetainPtr<const CPDF_Stream> form = ToStream(named);
         if (IsForm(form) && depth == kMaxFormDepth) {
           // PDFium leaves a form this deep empty. Another reader may draw
           // it, so the facts are cut.
