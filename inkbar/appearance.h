@@ -63,6 +63,19 @@ int INK_Appearance_AddOpacity(INK_APPEARANCE* a,
                               float fill,
                               float stroke);
 
+// /Resources /ExtGState /<name> << /BM /Normal >> for |mode| 0 or
+// << /BM /Multiply >> for |mode| 1, so an appearance can draw with the blend
+// mode a file's own appearance used: a highlight multiplied over the page
+// leaves the text under it readable, where an opaque one hides it. The content
+// applies it with /<name> gs, which sets the blend mode alone and leaves the
+// opacity as it was, so it composes with an INK_Appearance_AddOpacity state
+// applied before or after it. As with any graphics state, the blend applies to
+// what the content paints after the gs until a Q restores the state saved by
+// the matching q, or another gs sets the blend mode: the content draws the
+// scope with q and Q around the items that blend. Fails for any other mode.
+// A name already used replaces the earlier state.
+int INK_Appearance_AddBlend(INK_APPEARANCE* a, const char* name, int mode);
+
 // /Resources /XObject /<name>: an image XObject from PNG (|format| 0) or JPEG
 // (|format| 1) bytes. A PNG's alpha becomes an /SMask. The image, and its
 // /SMask when it has one, is marked /Interpolate true, so viewers that honour

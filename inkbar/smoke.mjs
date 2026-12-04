@@ -12,7 +12,7 @@ assert.ok(pdfPath, 'usage: node inkbar/smoke.mjs <one-page.pdf>')
 
 const exportsUrl = new URL('./out/exports.txt', import.meta.url)
 const names = readFileSync(fileURLToPath(exportsUrl), 'utf8').split('\n').filter(Boolean)
-assert.equal(names.length, 116)
+assert.equal(names.length, 117)
 
 const m = await createModule()
 for (const name of names) {
@@ -6070,6 +6070,107 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
       assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
     })
+  }
+  // Page 5: a line of text, a highlight over it (the first) and one over
+  // nothing (the second), neither with an appearance. INK_Appearance_AddBlend
+  // names a /BM graphics state: yellow multiplied over the text leaves the
+  // glyphs dark, where an opaque yellow covers them. The blend reaches only
+  // what the content paints after its gs and inside its q ... Q.
+  const yellow = '1 1 0 rg'
+  // Pixels with less than half red, between x |left| and |right| inside the
+  // first highlight's band: the glyphs, as yellow multiplied keeps red.
+  const darkIn = (pixels, left, right) => {
+    let n = 0
+    for (let row = pixels.height - 138; row < pixels.height - 62; row++) {
+      for (let x = left; x < right; x++) if (pixels.bytes[(row * pixels.width + x) * 4 + 2] < 128) n++
+    }
+    return n
+  }
+  const zones = [
+    [12, 128],
+    [132, 248],
+    [252, 388],
+  ]
+  const darkZones = (doc, flags = FPDF_ANNOT) => {
+    const pixels = renderPixels(doc, 5, flags)
+    return zones.map(([left, right]) => darkIn(pixels, left, right))
+  }
+  const pixel = (doc, x, y) => {
+    const { bytes, width, height } = renderPixels(doc, 5)
+    const o = ((height - 1 - y) * width + x) * 4
+    return [...bytes.subarray(o, o + 4)]
+  }
+  const addBlend = (a, name, mode) => withStrings([name], (n) => m._INK_Appearance_AddBlend(a, n, mode))
+  const addOpacity = (a, name, fill, stroke) => withStrings([name], (n) => m._INK_Appearance_AddOpacity(a, n, fill, stroke))
+  const install = (doc, index, a) => {
+    const page = m._FPDF_LoadPage(doc, 5)
+    const annot = handleFor(page, annotsOf(doc, 5)[index].objectNumber)
+    assert.equal(m._INK_Annot_SetAppearance(annot, a), 1)
+    m._FPDFPage_CloseAnnot(annot)
+    m._FPDF_ClosePage(page)
+  }
+  const blendFacts = (doc) => annotsOf(doc, 5).map((a) => [a.subtype, a.appearanceBlend, a.appearanceAlpha])
+  const checkBlended = (doc, text, label) => {
+    const [first, second, third] = darkZones(doc)
+    assert.equal(first, text[0], `${label}: the glyphs under the multiplied yellow`)
+    assert.deepEqual([second, third], [0, 0], `${label}: the yellow painted after the scope and after /BM /Normal`)
+    for (const x of [30, 75]) {
+      const [b, g, r] = pixel(doc, x, 30)
+      assert.ok(r > 245 && g > 245 && b > 115 && b < 140, `${label}: yellow at half opacity, multiplied, at ${x}: ${[r, g, b]}`)
+    }
+    assert.deepEqual(
+      blendFacts(doc),
+      [
+        ['Highlight', ['Multiply', 'Normal'], undefined],
+        ['Highlight', ['Multiply'], { fill: [0.5], stroke: [0.5] }],
+      ],
+      `${label}: the blend and opacity facts`,
+    )
+  }
+  for (const [label, bytes] of [
+    ['plain', plain],
+    ['AES-256', encrypted],
+  ]) {
+    const [text, full, incremental] = withPdf(bytes, (doc) => {
+      const text = darkZones(doc, 0)
+      for (const n of text) assert.ok(n > 100, `${label}: the page's text in each zone: ${text}`)
+
+      // An opaque yellow, no blend named: the glyphs are covered.
+      const opaque = newAppearance(doc, [10, 60, 390, 140], `${yellow} 10 60 380 80 re f`, true)
+      install(doc, 0, opaque)
+      assert.deepEqual(darkZones(doc), [0, 0, 0], `${label}: an opaque yellow covers the text`)
+      assert.equal(blendFacts(doc)[0][1], undefined)
+
+      // Multiply inside q ... Q, then plain yellow after the Q, then Multiply
+      // and a later /BM /Normal before the third.
+      const blended = newAppearance(
+        doc,
+        [10, 60, 390, 140],
+        `q /M gs ${yellow} 10 60 120 80 re f Q ${yellow} 130 60 120 80 re f /M gs /N gs ${yellow} 250 60 140 80 re f`,
+        true,
+      )
+      assert.equal(addBlend(blended, 'M', 1), 1)
+      assert.equal(addBlend(blended, 'N', 0), 1)
+      for (const mode of [2, -1]) assert.equal(addBlend(blended, 'X', mode), 0, `${label}: blend mode ${mode}`)
+      for (const bad of ['M 1', '/M', '']) assert.equal(addBlend(blended, bad, 1), 0, `${label}: blend name "${bad}"`)
+      assert.equal(addBlend(0, 'M', 1), 0)
+      install(doc, 0, blended)
+
+      // Blend named before opacity, the two applied in either order.
+      const both = newAppearance(doc, [10, 10, 100, 50], `q /M gs /A gs ${yellow} 10 10 40 40 re f Q q /A gs /M gs ${yellow} 55 10 40 40 re f Q`, true)
+      assert.equal(addBlend(both, 'M', 1), 1)
+      assert.equal(addOpacity(both, 'A', 0.5, 0.5), 1)
+      install(doc, 1, both)
+
+      checkBlended(doc, text, label)
+      return [text, saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    })
+    for (const [kind, file] of [
+      ['full', full],
+      ['incremental', incremental],
+    ]) {
+      withPdf(file, (doc) => checkBlended(doc, text, `${label}, ${kind} save reopened`))
+    }
   }
   // The encrypted twin reports the same, object numbers aside.
   const unnumbered = (pages) => pages.map((entries) => entries.map((a) => without(a, 'objectNumber', 'generation', 'popupRef', 'parent')))

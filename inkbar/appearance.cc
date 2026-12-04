@@ -298,6 +298,17 @@ int INK_Appearance_AddOpacity(INK_APPEARANCE* a,
   return 1;
 }
 
+int INK_Appearance_AddBlend(INK_APPEARANCE* a, const char* name, int mode) {
+  if (!a || !IsPlainName(name) || (mode != 0 && mode != 1)) {
+    return 0;
+  }
+  ScopedFPDFDocumentView view(FPDFDocumentFromCPDFDocument(a->doc));
+  ResourceDict(a, "ExtGState")
+      ->SetNewFor<CPDF_Dictionary>(name)
+      ->SetNewFor<CPDF_Name>("BM", mode ? "Multiply" : "Normal");
+  return 1;
+}
+
 int INK_Appearance_AddImage(INK_APPEARANCE* a,
                             const char* name,
                             int format,

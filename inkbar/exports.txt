@@ -24,6 +24,7 @@ FPDF_RenderPageBitmap
 INK_Appearance_New
 INK_Appearance_AddFont
 INK_Appearance_AddOpacity
+INK_Appearance_AddBlend
 INK_Appearance_AddImage
 INK_Appearance_AddPage
 INK_Appearance_AddForm
