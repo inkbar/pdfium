@@ -595,10 +595,11 @@ class PathModel {
 // nothing is kept on the document.
 //
 // It always reads the graphics states: every entry of the /ExtGState in the
-// resources of the stream and of each form it paints with Do, to any depth
-// PDFium draws; and where content draws with resources that have no
-// /ExtGState of their own, or with the page's, the page's entries it names
-// with gs.
+// resources of the stream; of each form it paints with Do, to any depth
+// PDFium draws, the entries the form's content names with gs; and where
+// content draws with resources that have no /ExtGState of their own, or
+// with the page's, the page's entries it names with gs. A blend mode set
+// inside an isolated or knockout group cuts the facts.
 //
 // With |with_style| (a free text) it reads the whole content, the forms it
 // paints included, for the style of the first text shown and the colour of
@@ -645,11 +646,18 @@ class AppearanceReader {
         stream->GetDict()->GetDictFor("Resources");
     const CPDF_Dictionary* resources =
         CPDF_Form::ChooseResourcesDict(own.Get(), nullptr, page_resources_);
+    if (IsApartGroup(stream->GetDict().Get())) {
+      ++isolated_;
+    }
     ReadStates(resources);
     const bool needs_content = NeedsContent(resources);
     if (with_style_ || needs_content) {
       int height = 0;
       ReadForm(stream, nullptr, StyleState(), 0, &height);
+    }
+    if (isolated_again_ &&
+        std::any_of(states_.blend.begin(), states_.blend.end(), Blends)) {
+      states_.cut = true;
     }
     if (stopped_) {
       text_.reset();
@@ -669,6 +677,27 @@ class AppearanceReader {
   const StateFacts& states() const { return states_; }
 
  private:
+  // Whether |mode| is a blend mode other than the two that paint over.
+  static bool Blends(const ByteString& mode) {
+    return mode != "Normal" && mode != "Compatible";
+  }
+
+  // Whether the form |dict| is a transparency group that is isolated or
+  // knockout, /S and /I read as PDFium reads them: its content is put
+  // together apart from what is under it.
+  static bool IsApartGroup(const CPDF_Dictionary* dict) {
+    RetainPtr<const CPDF_Dictionary> group = dict->GetDictFor("Group");
+    if (!group || group->GetByteStringFor("S") != "Transparency") {
+      return false;
+    }
+    for (const char* key : {"I", "K"}) {
+      if (group->GetIntegerFor(key) != 0 || group->GetBooleanFor(key, false)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Takes |units| of work; false, and the walk stopped, once it is spent.
   // A walk stopped for another reason takes nothing and leaves what the
   // report has left for later annotations.
@@ -754,6 +783,11 @@ class AppearanceReader {
           if (mode.IsEmpty()) {
             break;
           }
+          // Inside an isolated or knockout group it does not blend with
+          // what is under the annotation.
+          if (isolated_ > 0 && Blends(mode)) {
+            states_.cut = true;
+          }
           if (states_.blend.size() == kMaxStateValues &&
               !states_.blend.count(mode)) {
             states_.cut = true;
@@ -790,8 +824,8 @@ class AppearanceReader {
                  : nullptr;
   }
 
-  // Adds every entry of the /ExtGState of |resources|, the resources a
-  // stream's content is drawn with, once a walk. The page's own are not
+  // Adds every entry of the /ExtGState of |resources|, the resources the
+  // appearance's own content is drawn with, once a walk. The page's own are not
   // read whole: content drawn with them adds the entries it names (see
   // NamedStates()). The look is charged kResourceWork, whether or not it
   // finds anything.
@@ -819,18 +853,26 @@ class AppearanceReader {
     }
   }
 
+  // A form the appearance paints is charged the look ReadStates() takes,
+  // though its states count only as its content names them.
+  void LookAtForm() {
+    if (!Work(kResourceWork)) {
+      states_.cut = true;
+    }
+  }
+
   // The /ExtGState a gs in content drawn with |resources| looks its name up
-  // in, when ReadStates() has not read all of it: the page's, which PDFium
-  // falls back on when the resources have none (and uses when a stream has
-  // no resources at all). nullptr when every entry gs can name was read.
+  // in, when ReadStates() has not read all of it: that of a form the
+  // appearance paints, whose entries count only when its content names
+  // them, and the page's, which PDFium falls back on when the resources
+  // have none (and uses when a stream has no resources at all). nullptr
+  // when every entry gs can name was read.
   RetainPtr<const CPDF_Dictionary> NamedStates(
       const CPDF_Dictionary* resources) {
-    if (resources && resources != page_resources_ &&
-        resources->GetDictFor("ExtGState")) {
-      return nullptr;
-    }
-    return CPDF_Form::ChooseResourcesOfType(resources, page_resources_,
-                                            "ExtGState");
+    RetainPtr<const CPDF_Dictionary> states =
+        CPDF_Form::ChooseResourcesOfType(resources, page_resources_,
+                                         "ExtGState");
+    return states && !state_lists_read_.count(states.Get()) ? states : nullptr;
   }
 
   // Whether the XObject resources content drawn with |resources| uses may
@@ -1104,6 +1146,17 @@ class AppearanceReader {
       std::vector<StyleState>* saved;
       ~Release() { *held -= saved->size(); }
     } release{&saved_held_, &saved};
+    // A painted form that is an isolated or knockout group holds what its
+    // content and the forms under it add. The appearance's own is counted
+    // in Read().
+    struct Apart {
+      int* count;
+      bool is;
+      ~Apart() { *count -= is ? 1 : 0; }
+    } apart{&isolated_, depth > 0 && IsApartGroup(dict.Get())};
+    if (apart.is) {
+      ++isolated_;
+    }
     PathModel path;
     // After a moveto PDFium reads path operators with a reader of its own
     // (ParsePathObject()), which keeps up to six numbers, takes each
@@ -1252,7 +1305,7 @@ class AppearanceReader {
                                              page_resources_);
           int below = 0;
           if (with_style_) {
-            ReadStates(form_resources);
+            LookAtForm();
             ReadForm(form.Get(), resources, state, depth + 1, &below);
           } else {
             // For the graphics states alone a form is entered once for the
@@ -1262,7 +1315,7 @@ class AppearanceReader {
             const auto [entry, fresh] = entered_.insert(
                 {{form.Get(), form_own ? nullptr : resources}, kEntering});
             if (fresh) {
-              ReadStates(form_resources);
+              LookAtForm();
               if (NeedsContent(form_resources)) {
                 ReadForm(form.Get(), resources, state, depth + 1, &below);
               }
@@ -1276,6 +1329,10 @@ class AppearanceReader {
               below = entry->second;
               if (depth + 1 + below > kMaxFormDepth) {
                 states_.cut = true;
+              }
+              // What it added is not told apart from the rest.
+              if (isolated_ > 0) {
+                isolated_again_ = true;
               }
             }
           }
@@ -1783,6 +1840,10 @@ class AppearanceReader {
   bool unread_ = false;
   // The /ExtGState dictionaries read whole, and the entries gs named.
   std::set<const CPDF_Dictionary*> state_lists_read_;
+  // How many isolated or knockout groups the walk is inside, and whether a
+  // form read before was painted again inside one.
+  int isolated_ = 0;
+  bool isolated_again_ = false;
   std::set<const CPDF_Dictionary*> named_read_;
   // Without |with_style_|, the forms entered, each with the resources it
   // was painted with when it has none of its own, and its height once it
@@ -2142,8 +2203,9 @@ void AppendRichText(std::string* out,
 // ,"appearanceAlpha":{ "fill": [...], "stroke": [...] },
 // ,"appearanceBlend":[...] and ,"appearanceForms":true for an annotation
 // whose /AP /N is a stream: the distinct /ca, /CA and /BM values of the
-// /ExtGState dictionaries in that stream's own /Resources and in those of
-// every form it paints, each list in ascending or byte order, and whether
+// /ExtGState entries in that stream's own /Resources and of those the
+// forms it paints name with gs, each list in ascending or byte order, and
+// whether
 // its own content paints a form. Read by AppearanceReader with the report's
 // appearance work; facts a cap cut, or a form that could not be read within
 // the limits, set |*cut|. Each key is absent when it has nothing.
