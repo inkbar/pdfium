@@ -130,6 +130,51 @@ bool IsText(const ByteString& bytes) {
   return IsPdfDoc(bytes);
 }
 
+// How many of the first |most| bytes of |bytes| to read as text when it is
+// longer: as many as end between characters (not inside a UTF-16 code unit
+// or surrogate pair, nor a UTF-8 sequence) and outside a language escape,
+// whose opening U+001B is left out with what follows it. The whole length
+// when |bytes| is no longer than |most|.
+size_t WholeTextPrefix(const ByteString& bytes, size_t most) {
+  const pdfium::span<const uint8_t> data = bytes.unsigned_span();
+  if (data.size() <= most) {
+    return data.size();
+  }
+  size_t end = most;
+  bool inside = false;
+  size_t opening = 0;
+  const bool big = end >= 2 && data[0] == 0xFE && data[1] == 0xFF;
+  const bool little = end >= 2 && data[0] == 0xFF && data[1] == 0xFE;
+  if (big || little) {
+    end -= end % 2;
+    const auto unit = [&data, big](size_t i) {
+      return big ? data[i] << 8 | data[i + 1] : data[i + 1] << 8 | data[i];
+    };
+    if (end >= 4 && unit(end - 2) >= 0xD800 && unit(end - 2) <= 0xDBFF) {
+      end -= 2;
+    }
+    for (size_t i = 2; i + 1 < end; i += 2) {
+      if (unit(i) == 0x1B) {
+        inside = !inside;
+        opening = i;
+      }
+    }
+  } else if (end >= 3 && data[0] == 0xEF && data[1] == 0xBB &&
+             data[2] == 0xBF) {
+    // |data[end]| is in range: |end| is less than the size.
+    while (end > 3 && (data[end] & 0xC0) == 0x80) {
+      --end;
+    }
+    for (size_t i = 3; i < end; ++i) {
+      if (data[i] == 0x1B) {
+        inside = !inside;
+        opening = i;
+      }
+    }
+  }
+  return inside ? opening : end;
+}
+
 // A zlib inflate stream, ended when it goes out of scope.
 struct Inflater {
   Inflater() { started = inflateInit(&z) == Z_OK; }
@@ -333,9 +378,28 @@ void AppendFileText(std::string* out,
     out->append("\"\"");
     return;
   }
-  if (IsText(bytes)) {
-    AppendWideText(out, PDF_DecodeText(bytes.unsigned_span()), limit, budget,
+  // At most 2 * |limit| + 4 bytes are read as text: |limit| written bytes
+  // never need more unless language escapes fill the string. A longer string
+  // is read to there and cut.
+  const size_t length = bytes.GetLength();
+  const size_t all = std::numeric_limits<size_t>::max();
+  const size_t most = limit <= (all - 4) / 2 ? 2 * limit + 4 : all;
+  const size_t read = WholeTextPrefix(bytes, most);
+  const ByteString start = read < length ? bytes.First(read) : bytes;
+  if (IsText(start)) {
+    const size_t before = budget->left();
+    AppendWideText(out, PDF_DecodeText(start.unsigned_span()), limit, budget,
                    cut);
+    if (read < length) {
+      *cut = true;
+    }
+    // A quarter of the bytes read is taken when the text written was less,
+    // which only language escapes make it: text without them writes at
+    // least that much.
+    const size_t taken = before - budget->left();
+    if (read / 4 > taken && !budget->Take(read / 4 - taken)) {
+      *cut = true;
+    }
     return;
   }
   const size_t room = std::min(limit, budget->left());
