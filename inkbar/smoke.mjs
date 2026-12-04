@@ -5827,8 +5827,8 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   // whose /RC is a Flate stream; page 1 a note with a pop-up, the pop-up and
   // a note without one; page 2 values of /Rotate and /RT; page 3 /DS and
   // appearance graphics states; page 4 language escapes in text; page 5 two
-  // highlights with no appearance; page 6 appearances that paint forms.
-  // annotation-update-encrypted.pdf is the same file
+  // highlights with no appearance; page 6 appearances that paint forms; page
+  // 7 what appearances draw and where. annotation-update-encrypted.pdf is the same file
   // AES-256 encrypted by qpdf, with an empty user password; qpdf numbered its
   // objects afresh, so object numbers come from the report.
   const richText =
@@ -6225,6 +6225,44 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
         ],
         `${label}: Inkbar's own translucent group`,
       )
+    })
+  }
+  // Page 7: what appearances draw and where. Seven free texts, each over a
+  // /DA that names Helvetica: text placed with Td, nothing stroked; with TD
+  // twice, inside a border stroked in one colour; with T* after TL, with
+  // strokes in two colours; with Tm in Courier, in a /BBox that /Rect
+  // stretches by 2 and by 4; inside a form with a /Matrix painted under a
+  // cm, in a TrueType font with a font file, the form stroking in grey and
+  // setting /ca; shown with ' in a Type 0 font whose descendant has a font
+  // file; in an appearance with a /Matrix of its own. Then two squares whose
+  // graphics states sit only in a form they paint, one form deep and two.
+  for (const [label, bytes, isEncrypted] of [
+    ['plain', plain, false],
+    ['AES-256', encrypted, true],
+  ]) {
+    withPdf(bytes, (doc) => {
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      const entries = annotsOf(doc, 7)
+      const helvetica = (origin, fontSize = 10) => ({ fontSize, color: [0], origin, font: 'Helvetica' })
+      assert.deepEqual(
+        entries.map((a) => [a.subtype, a.appearanceText, a.appearanceStroke, a.appearanceAlpha, a.appearanceBlend, a.appearanceForms]),
+        [
+          ['FreeText', helvetica([15, 40]), undefined, undefined, undefined, undefined],
+          ['FreeText', helvetica([128, 38]), { color: [0, 0, 1] }, undefined, undefined, undefined],
+          ['FreeText', helvetica([235, 38]), { color: [1, 0, 0], mixed: true }, undefined, undefined, undefined],
+          ['FreeText', { fontSize: 8, color: [0], origin: [30, 90], font: 'Courier' }, undefined, undefined, undefined, undefined],
+          ['FreeText', { fontSize: 12, color: [0], origin: [143, 91], font: 'ABCDEF+Tiny', fontEmbedded: true }, { color: [0.5] }, { fill: [0.75], stroke: [] }, undefined, true],
+          ['FreeText', { fontSize: 10, color: [0], origin: [235, 100], font: 'Tiny0', fontEmbedded: true }, undefined, undefined, undefined, undefined],
+          ['FreeText', helvetica([345, 20], 5), undefined, undefined, undefined, undefined],
+          ['Square', undefined, undefined, { fill: [0.3], stroke: [] }, ['Darken'], true],
+          ['Square', undefined, undefined, { fill: [0.2], stroke: [0.4, 0.9] }, ['Overlay'], true],
+        ],
+        `${label}: what the appearances draw`,
+      )
+      assert.deepEqual(entries.slice(0, 7).map((a) => a.defaultAppearanceFont), Array(7).fill('Helvetica'), `${label}: the font /DA names`)
+      for (const entry of entries) assert.equal(entry.truncated, undefined, `${label}: ${JSON.stringify(entry)}`)
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
     })
   }
   // The encrypted twin reports the same, object numbers aside.
