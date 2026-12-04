@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Edward Coleridge Smith
 //
-// Installs a caller-drawn appearance stream on an annotation, and stores
-// Inkbar's annotation data beside it.
+// Installs a caller-drawn appearance stream on an annotation, stores
+// Inkbar's annotation data beside it, and gives what an update of an
+// annotation in place needs beyond PDFium's own setters: a key removed, the
+// annotation moved to the end of its page's /Annots, and its pop-up.
 //
 // An INK_APPEARANCE is a Form XObject being built. INK_Appearance_New starts
 // one; the Add functions name resources its content uses;
@@ -61,6 +63,19 @@ int INK_Appearance_AddOpacity(INK_APPEARANCE* a,
                               float fill,
                               float stroke);
 
+// /Resources /ExtGState /<name> << /BM /Normal >> for |mode| 0 or
+// << /BM /Multiply >> for |mode| 1, so an appearance can draw with the blend
+// mode a file's own appearance used: a highlight multiplied over the page
+// leaves the text under it readable, where an opaque one hides it. The content
+// applies it with /<name> gs, which sets the blend mode alone and leaves the
+// opacity as it was, so it composes with an INK_Appearance_AddOpacity state
+// applied before or after it. As with any graphics state, the blend applies to
+// what the content paints after the gs until a Q restores the state saved by
+// the matching q, or another gs sets the blend mode: the content draws the
+// scope with q and Q around the items that blend. Fails for any other mode.
+// A name already used replaces the earlier state.
+int INK_Appearance_AddBlend(INK_APPEARANCE* a, const char* name, int mode);
+
 // /Resources /XObject /<name>: an image XObject from PNG (|format| 0) or JPEG
 // (|format| 1) bytes. A PNG's alpha becomes an /SMask. The image, and its
 // /SMask when it has one, is marked /Interpolate true, so viewers that honour
@@ -101,6 +116,60 @@ int INK_Annot_SetAppearance(FPDF_ANNOTATION annot, INK_APPEARANCE* a);
 int INK_Annot_SetData(FPDF_ANNOTATION annot,
                       const unsigned char* json,
                       size_t len);
+
+// Removes |key| (a name's bytes, without the slash) from the annotation's own
+// dictionary. It is for markup annotations: a widget (/Subtype /Widget) is
+// refused whatever the key, since a widget merged with its field would lose
+// the field's /T, /FT, /Kids, /V, /DV, /Ff or /Opt. Returns 1 when the key
+// was there, 0 when it was not (nothing is changed), and -1 on bad input: a
+// NULL handle or one whose annotation is gone, a widget, a NULL or empty
+// key, or one of the keys an annotation cannot lose: /Type, /Subtype, /Rect
+// (without them it is no annotation), /P (its page) and /Parent (a pop-up's
+// parent). Removing /AP removes
+// every appearance; to drop only the rollover and down appearances, install
+// a normal one with INK_Annot_SetAppearance, which replaces the whole /AP.
+// Nothing else is touched: the value removed stays in the document while
+// anything else refers to it, and a full save leaves it out otherwise.
+int INK_Annot_RemoveKey(FPDF_ANNOTATION annot, const char* key);
+
+// Writes /RD [left top right bottom] on the annotation, replacing any /RD it
+// had: the insets from /Rect to the box the annotation draws, in the order
+// ISO 32000 gives them (the left, top, right and bottom differences between
+// /Rect and the boundaries of the square, circle, text box or caret). For a
+// FreeText, Square, Circle or Caret only; any other subtype (a widget
+// included), a value that is negative or not finite, or a NULL handle or one
+// whose annotation is gone is refused and nothing is written. Whether the
+// insets fit inside /Rect is the caller's to keep. Returns 1 when written,
+// -1 when refused. Writes nothing else.
+int INK_Annot_SetFringe(FPDF_ANNOTATION annot,
+                        float left,
+                        float top,
+                        float right,
+                        float bottom);
+
+// Moves the annotation's entry to the end of |page|'s /Annots, keeping its
+// object, its object number and every other entry's order; the handle stays
+// valid. Returns 1 on success, also when it is already last (then nothing is
+// written), and 0 when the annotation is not of |page|, is written inline
+// in /Annots (it has no object of its own), or is listed there more than
+// once. Places in /Annots after the old one move down by one, so a caller
+// holding places (INK_Annot_Draw's |annot_index|, a report's "index") reads
+// the page again. When pages share one indirect /Annots array, the move
+// reorders it for every page that uses it, and the places on those pages
+// shift too. PDFium keeps no list of a page's annotations to go stale:
+// a render lists them afresh, and one under way (INK_Render_Start) has
+// already listed them.
+int INK_Annot_MoveToEnd(FPDF_PAGE page, FPDF_ANNOTATION annot);
+
+// The annotation's /Popup as a handle on |page|, closed with
+// FPDFPage_CloseAnnot; NULL unless /Popup is a reference to another object
+// that is a dictionary with /Subtype /Popup and is listed in |page|'s
+// /Annots exactly once, as a reference. So a /Popup that names the
+// annotation itself, one written inline, one not on the page, one listed
+// twice and one that is no pop-up give NULL, as do a NULL handle, one whose
+// annotation is gone and an annotation of another page. Never writes to the
+// document.
+FPDF_ANNOTATION INK_Annot_Popup(FPDF_PAGE page, FPDF_ANNOTATION annot);
 
 #ifdef __cplusplus
 }  // extern "C"

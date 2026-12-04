@@ -27,43 +27,22 @@ int INK_Redact_SetOverlay(FPDF_DOCUMENT doc,
                           FPDF_ANNOTATION annot,
                           void* appearance);
 
-// Applies REDACT annotations of |page|: those at |marks| (count > 0), then
-// every other REDACT annotation of the page that carries /INKB_Gloss when
-// |own_locked| is 1. Each such own mark first gets an overlay tagged
-// /INKB_Overlay true: a tagged copy of its /RO in the /RO's place (the file
-// may use the stream elsewhere, and the tag must not reach those uses), or,
-// without one, the overlay upstream would synthesise from its /IC and overlay
-// text, installed as its /RO. An /RO that already carries the tag is kept.
-// Calls FPDFPage_GenerateContent. Writes the number of non-REDACT annotations
+// Applies the REDACT annotations of |page| at |marks| (count > 0). Calls
+// FPDFPage_GenerateContent. Writes the number of non-REDACT annotations
 // removed to *out_removed and the number of REDACT annotations left on the
 // page to *out_left. Returns 1 when applied, 0 when there was nothing to
-// apply, -1 on failure. The caller closes the handles at |marks| afterwards.
-// Before anything is changed it asks what INK_Redact_Unremovable asks, of the
-// marks it is about to apply: when something the apply cannot rewrite is
-// painted under one, or the page could not be read to tell, it returns -1
-// and the page is as it was. After any other failure the page may be partly
-// changed: reload the document.
+// apply (|count| 0), -1 on failure. The caller closes the handles at |marks|
+// afterwards. Before anything is changed it asks what INK_Redact_Unremovable
+// asks, of the marks it is about to apply: when something the apply cannot
+// rewrite is painted under one, or the page could not be read to tell, it
+// returns -1 and the page is as it was. After any other failure the page may
+// be partly changed: reload the document.
 int INK_Redact_ApplyPage(FPDF_DOCUMENT doc,
                          FPDF_PAGE page,
                          const FPDF_ANNOTATION* marks,
                          int count,
-                         int own_locked,
                          unsigned* out_removed,
                          unsigned* out_left);
-
-// Writes the quads of the REDACT annotations of |page| that carry
-// /INKB_Gloss, in /Annots order: 8 floats per quad in the corner order
-// INK_Inspect_Page takes, a mark's /QuadPoints when it has them, else one
-// quad from its /Rect (quads that are not finite or empty fall back to the
-// /Rect, as the apply does). Writes at most |capacity| quads to |out| (which
-// may be NULL when |capacity| is 0) and returns the total number of quads, so
-// a caller can size a buffer and call again. Returns -1 on failure, and for
-// a |capacity| of 2^29 quads or more. Call it
-// before INK_Redact_ApplyPage, which removes the marks.
-int INK_Redact_OwnLockedQuads(FPDF_DOCUMENT doc,
-                              FPDF_PAGE page,
-                              float* out,
-                              int capacity);
 
 // What is painted under each region of page |page_index| that the apply
 // cannot rewrite, as a UTF-8 JSON report in a malloc'd buffer the caller

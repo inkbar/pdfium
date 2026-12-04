@@ -50,6 +50,7 @@ extern "C" {
 //     "quads": [...], "color": [...], "interiorColor": [...], "opacity": 0.5,
 //     "contents": Text, "author": Text, "created": Text, "modified": Text,
 //     "icon": "Comment", "inReplyTo": [7, 0], "intent": "FreeTextCallout",
+//     "replyType": "Group", "rotate": 90,
 //     "line": [x1, y1, x2, y2], "lineEndings": ["None", "OpenArrow"],
 //     "vertices": [...], "inkLists": [[...], ...],
 //     "borderStyle": { "width": 1, "style": "D", "dash": [3, 2] },
@@ -60,6 +61,11 @@ extern "C" {
 //     "fringe": [l, t, r, b], "lineEnding": "OpenArrow",
 //     "defaultAppearanceFont": "Helvetica",
 //     "appearanceText": { "fontSize": 12, "color": [0.5] },
+//     "appearanceAlpha": { "fill": [0.5], "stroke": [1] },
+//     "appearanceBlend": ["Multiply"], "appearanceForms": true,
+//     "defaultStyle": Text,
+//     "textEscapes": ["Contents", "T"],
+//     "richText": Text, "keys": ["Contents", "F", "Rect", "Subtype"],
 //     "truncated": true } ],
 //   "truncated": false }
 // Each entry takes from the report's 16 MB as it is written (keys charged
@@ -88,7 +94,12 @@ extern "C" {
 // that is not a name is null). "inReplyTo" is /IRT when it is a reference;
 // it may name the annotation itself. "da" is /DA and "q" /Q, the
 // annotation's own, not inherited. "pmd" is true when /PMD is present.
-// "parent" is /Parent when it is a reference. "tabs" is the page's /Tabs, a
+// "parent" is /Parent when it is a reference. "replyType" is /RT, the reply
+// type of an annotation with /IRT (R or Group in ISO 32000-2), when it is a
+// name. "rotate" is the annotation's own /Rotate when it is a finite number,
+// written as other numbers are; ISO 32000 defines no /Rotate on an
+// annotation, but some editors write one. Another value leaves the key out,
+// and "keys" still lists RT or Rotate. "tabs" is the page's /Tabs, a
 // name, or null.
 // "savedData" is true when the dictionary has the key /INKB_Gloss, whatever
 // it holds (INK_Annot_SavedData gives its data only when it is a stream it
@@ -133,6 +144,52 @@ extern "C" {
 // or with another filter, or passes either limit, gives no "appearanceText",
 // and once the report's units or bytes are spent no free text after it
 // does; "appearanceText" is optional, so this is not "truncated".
+// "appearanceAlpha" and "appearanceBlend" are read when /AP /N is a stream
+// (an appearance of one state): from that stream's own /Resources /ExtGState
+// only, each entry resolved when it is a reference, without parsing any
+// content and loading no font. A form XObject the appearance paints is not
+// entered, so a graphics state set inside a nested form is not seen.
+// "appearanceAlpha" gives the distinct /ca ("fill") and /CA ("stroke")
+// numbers, finite ones only, each list in ascending order (one of them may
+// be empty); "appearanceBlend" the distinct /BM names (an array gives its
+// first entry when that is a name), in byte order. Each is absent when no
+// entry sets it. At most 64 /ExtGState entries are read and 16 values kept
+// in each list; past either the entry has "truncated": true.
+// "appearanceForms" is true when that same stream's own content paints a
+// form XObject with Do (a stream with /Subtype /Form, looked up in the
+// stream's /Resources /XObject, else the page's, as it is drawn; an image
+// does not count). It is there because "appearanceAlpha" and
+// "appearanceBlend" cover only the stream itself: a highlight that sets
+// /BM /Multiply inside a form it paints reports no Multiply, and this key
+// tells a caller that the facts may be incomplete. The form is not entered.
+// When none of the first 64 XObject entries is a form, the content is not
+// read. Otherwise it is read with the tokenizer, caps and work of the
+// "appearanceText" walk; a stream that cannot be read within them gives the
+// entry "truncated": true, as the key cannot then be given. Absent when the
+// stream paints no form.
+// "defaultStyle" is /DS, the default style string, as Text when it is a text
+// string; another type leaves it out and "keys" still lists DS.
+// "textEscapes" names the annotation's own text strings among /Contents, /T,
+// /Subj, /RC and /DS (in that order) whose bytes hold a language escape (ISO
+// 32000-2 7.9.2.2): in UTF-16 with a byte order mark the code unit U+001B,
+// in UTF-8 with one or in PDFDocEncoding the byte 0x1B. The code itself is
+// not read. The report's Text has the escapes taken out (PDFium's
+// decoding), so this is how a caller knows that writing the text back would
+// drop them. Absent when no such string holds one.
+// "keys" is given for every entry: the names of the dictionary's own keys
+// (not those of /AP or any dictionary inside it), written as other names
+// are, in byte order (PDFium's parser keeps a dictionary sorted by key, a key
+// written twice once), at most 256; past that the entry has "truncated":
+// true. A key is listed whatever it holds, null included.
+// "richText" is /RC: a text string as Text; or a stream decoded whole within
+// 1 MB (no filter, or one FlateDecode with a PNG predictor undone, through
+// the bounded decode INK_Annot_SavedData uses, the inflate stopped at the
+// cap), its bytes then read as a text string's. A stream that does not
+// decode within 1 MB, or with another filter, gives no "richText"; "keys"
+// still lists RC. A report reads at most 64 MB of /RC streams, each charged
+// its stored bytes (at most 2 MB) and what it decoded to (1 MB when it did
+// not): once less than 3 MB is left, a later stream is not read and its
+// entry has "truncated": true. Never writes to the document.
 char* INK_Annots_Page(FPDF_DOCUMENT doc, int page_index);
 
 // The saved data of an annotation Inkbar wrote: its /INKB_Gloss stream,

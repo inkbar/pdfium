@@ -37,6 +37,7 @@
 #include "core/fxcrt/fx_coordinates.h"
 #include "core/fxcrt/fx_number.h"
 #include "core/fxcrt/retain_ptr.h"
+#include "core/fxcrt/span.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
 #include "inkbar/json.h"
 #include "inkbar/report.h"
@@ -140,6 +141,20 @@ constexpr size_t kMaxStyleDecodeBytes = 64 * 1024 * 1024;
 // The most operands kept for an operator, as PDFium's content parser keeps.
 constexpr size_t kMaxOperands = 16;
 
+// The most key names an entry lists.
+constexpr size_t kMaxKeys = 256;
+// The most /ExtGState entries read for one appearance, and the most distinct
+// values given in each of "appearanceAlpha"'s lists and "appearanceBlend".
+constexpr size_t kMaxGraphicsStates = 64;
+constexpr size_t kMaxStateValues = 16;
+// The work one report may spend reading /RC streams: each is charged its
+// stored bytes, at most 2 MB (the most the bounded decode reads for a 1 MB
+// cap), and what it decodes to, or the whole 1 MB cap when it did not decode
+// within it. Once less than one stream's worst case (3 MB) is left, the free
+// texts after it get no "richText" and are cut. Real rich text is a few KB.
+constexpr size_t kMaxRichTextDecodeBytes = 64 * 1024 * 1024;
+constexpr size_t kRichTextStoredCharge = 2 * kMaxTextBytes;
+
 // The text style of the first text an appearance stream shows: the font size
 // scaled to the stream's space (not finite when none) and the fill colour's
 // components (empty when none can be given).
@@ -159,6 +174,8 @@ struct Context {
   // What is left of kMaxStyleWork and of kMaxStyleDecodeBytes.
   size_t style_work = kMaxStyleWork;
   size_t style_decode = kMaxStyleDecodeBytes;
+  // What is left of kMaxRichTextDecodeBytes.
+  size_t rich_text_decode = kMaxRichTextDecodeBytes;
 };
 
 // The page's /Resources, from it or the nearest /Parent that has them, as
@@ -224,10 +241,92 @@ class StyleReader {
     return style;
   }
 
+  // Whether |stream|'s own content paints a form XObject with Do, the form
+  // not entered: its operators read with the same tokenizer, caps and work
+  // as a style walk. When its XObject resources (its own, else the page's,
+  // as it is drawn) hold no form among at most kMaxGraphicsStates entries,
+  // the content is not read. nullopt when it had to be read and could not
+  // be within those limits.
+  std::optional<bool> PaintsForm(const CPDF_Stream* stream) {
+    RetainPtr<const CPDF_Dictionary> own =
+        stream->GetDict()->GetDictFor("Resources");
+    const CPDF_Dictionary* resources = CPDF_Form::ChooseResourcesDict(
+        own.Get(), nullptr, page_resources_);
+    RetainPtr<const CPDF_Dictionary> xobjects =
+        CPDF_Form::ChooseResourcesOfType(resources, page_resources_, "XObject");
+    const auto is_form = [](RetainPtr<const CPDF_Object> object) {
+      const CPDF_Stream* form = object ? object->AsStream() : nullptr;
+      return form && form->GetDict()->GetNameFor("Subtype") == "Form";
+    };
+    if (!xobjects) {
+      return false;
+    }
+    {
+      size_t read = 0;
+      bool any = false;
+      CPDF_DictionaryLocker locker(xobjects);
+      for (const auto& item : locker) {
+        if (read++ == kMaxGraphicsStates || is_form(xobjects->GetDirectObjectFor(
+                                                 item.first.AsStringView()))) {
+          any = true;
+          break;
+        }
+      }
+      if (!any) {
+        return false;
+      }
+    }
+    const size_t stored = stream->GetRawSize();
+    if (stored > kMaxAppearanceStoredBytes || !Work(kFormWork) ||
+        !Work(stored / 64)) {
+      return std::nullopt;
+    }
+    std::optional<DataVector<uint8_t>> decoded = inkbar::report::DecodeWhole(
+        stream, std::min(kMaxAppearanceBytes, *decode_));
+    if (!decoded.has_value()) {
+      return std::nullopt;
+    }
+    *decode_ -= decoded->size();
+    const pdfium::span<const uint8_t> data = decoded.value();
+    CPDF_StreamParser parser(data);
+    ByteString name;
+    bool has_name = false;
+    while (true) {
+      const CPDF_StreamParser::ElementType type = parser.ParseNextElement();
+      if (type == CPDF_StreamParser::ElementType::kEndOfData) {
+        return false;
+      }
+      if (!Work(1)) {
+        return std::nullopt;
+      }
+      if (type != CPDF_StreamParser::ElementType::kKeyword) {
+        has_name = type == CPDF_StreamParser::ElementType::kName;
+        if (has_name) {
+          name = PDF_NameDecode(parser.GetWord().Substr(1));
+        }
+        continue;
+      }
+      const ByteStringView op = parser.GetWord();
+      if (op == "Do" && has_name &&
+          is_form(xobjects->GetDirectObjectFor(name.AsStringView()))) {
+        return true;
+      }
+      if (op == "BI" && !SkipInlineImage(&parser, data)) {
+        return std::nullopt;
+      }
+      has_name = false;
+    }
+  }
+
  private:
   // Takes |units| of work; false, and the walk stopped, once it is spent.
+  // A walk stopped for another reason takes nothing and leaves what the
+  // report has left for later free texts.
   bool Work(size_t units) {
-    if (stopped_ || units > *work_) {
+    if (stopped_) {
+      return false;
+    }
+    if (units > *work_) {
       *work_ = 0;
       stopped_ = true;
       return false;
@@ -617,6 +716,294 @@ void AppendDefaultAppearanceFont(std::string* out,
   }
 }
 
+// ,"keys":[names] of |annot|'s own keys in PDFium's order (byte order: the
+// parser keeps a dictionary sorted by key), at most kMaxKeys of them and as
+// many as |budget| allows. Sets |*cut| when there were more.
+void AppendKeys(std::string* out,
+                const CPDF_Dictionary* annot,
+                Budget* budget,
+                bool* cut) {
+  AppendNextKey(out, "keys");
+  out->push_back('[');
+  size_t written = 0;
+  CPDF_DictionaryLocker locker(annot);
+  for (const auto& item : locker) {
+    if (written == kMaxKeys) {
+      *cut = true;
+      break;
+    }
+    const size_t mark = out->size();
+    if (written > 0) {
+      out->push_back(',');
+    }
+    AppendName(out, item.first);
+    if (!budget->Take(out->size() - mark)) {
+      out->resize(mark);
+      *cut = true;
+      break;
+    }
+    ++written;
+  }
+  out->push_back(']');
+}
+
+// ,"richText": /RC as text: a text string as other text strings are written,
+// or a stream decoded whole within the text cap (kMaxTextBytes) through the
+// bounded decode saved data uses, its bytes then read as a text string's.
+// Absent when /RC is neither, or a stream that does not decode within the
+// cap; "keys" still lists RC. A stream met once the report's allowance for
+// them is spent is left out and cut.
+void AppendRichText(std::string* out,
+                    Context* context,
+                    const CPDF_Dictionary* annot,
+                    Budget* budget,
+                    bool* cut) {
+  RetainPtr<const CPDF_Object> rc = EntryFor(annot, "RC");
+  if (!rc) {
+    return;
+  }
+  if (rc->IsString()) {
+    AppendNextKey(out, "richText");
+    AppendFileText(out, rc->GetString(), kMaxTextBytes, budget, cut);
+    return;
+  }
+  const CPDF_Stream* stream = rc->AsStream();
+  if (!stream) {
+    return;
+  }
+  // Charged before it is read: at most kRichTextStoredCharge stored bytes are
+  // read and kMaxTextBytes decoded.
+  if (context->rich_text_decode < kRichTextStoredCharge + kMaxTextBytes) {
+    context->rich_text_decode = 0;
+    *cut = true;
+    return;
+  }
+  context->rich_text_decode -=
+      std::min(stream->GetRawSize(), kRichTextStoredCharge);
+  std::optional<DataVector<uint8_t>> decoded =
+      inkbar::report::DecodeWhole(stream, kMaxTextBytes);
+  context->rich_text_decode -=
+      decoded.has_value() ? decoded->size() : kMaxTextBytes;
+  if (!decoded.has_value()) {
+    return;
+  }
+  AppendNextKey(out, "richText");
+  AppendFileText(
+      out,
+      ByteString(ByteStringView(pdfium::span<const uint8_t>(decoded.value()))),
+      kMaxTextBytes, budget, cut);
+}
+
+// ,"appearanceAlpha":{ "fill": [...], "stroke": [...] } and
+// ,"appearanceBlend":[...]: the distinct /ca, /CA and /BM values of the
+// /ExtGState dictionaries in the own /Resources of the annotation's /AP /N
+// when that is a stream, each list in ascending or byte order. Forms the
+// appearance paints are not entered, and no content is parsed. At most
+// kMaxGraphicsStates entries are read and kMaxStateValues values kept in each
+// list; past either |*cut| is set. Each key is absent when it has nothing.
+void AppendGraphicsStates(std::string* out,
+                          const CPDF_Dictionary* annot,
+                          Budget* budget,
+                          bool* cut) {
+  RetainPtr<const CPDF_Object> ap_object = EntryFor(annot, "AP");
+  const CPDF_Dictionary* ap = ap_object ? ap_object->AsDictionary() : nullptr;
+  RetainPtr<const CPDF_Object> normal = EntryFor(ap, "N");
+  const CPDF_Stream* stream = normal ? normal->AsStream() : nullptr;
+  if (!stream) {
+    return;
+  }
+  RetainPtr<const CPDF_Dictionary> stream_dict = stream->GetDict();
+  RetainPtr<const CPDF_Object> resources_object =
+      EntryFor(stream_dict.Get(), "Resources");
+  const CPDF_Dictionary* resources =
+      resources_object ? resources_object->AsDictionary() : nullptr;
+  RetainPtr<const CPDF_Object> states_object =
+      EntryFor(resources, "ExtGState");
+  const CPDF_Dictionary* states =
+      states_object ? states_object->AsDictionary() : nullptr;
+  if (!states) {
+    return;
+  }
+  std::set<float> fill;
+  std::set<float> stroke;
+  std::set<ByteString> blend;
+  const auto add_number = [cut](std::set<float>* values,
+                                const CPDF_Object* object) {
+    const CPDF_Number* number = ToNumber(object);
+    if (!number || !std::isfinite(number->GetNumber())) {
+      return;
+    }
+    if (values->size() == kMaxStateValues &&
+        !values->count(number->GetNumber())) {
+      *cut = true;
+      return;
+    }
+    values->insert(number->GetNumber());
+  };
+  size_t read = 0;
+  CPDF_DictionaryLocker locker(states);
+  for (const auto& item : locker) {
+    if (read == kMaxGraphicsStates) {
+      *cut = true;
+      break;
+    }
+    ++read;
+    RetainPtr<const CPDF_Object> state_object =
+        item.second ? item.second->GetDirect() : nullptr;
+    const CPDF_Dictionary* state =
+        state_object ? state_object->AsDictionary() : nullptr;
+    if (!state) {
+      continue;
+    }
+    add_number(&fill, EntryFor(state, "ca").Get());
+    add_number(&stroke, EntryFor(state, "CA").Get());
+    RetainPtr<const CPDF_Object> bm = EntryFor(state, "BM");
+    if (bm && bm->IsArray()) {
+      bm = bm->AsArray()->GetDirectObjectAt(0);
+    }
+    if (bm && bm->IsName()) {
+      if (blend.size() == kMaxStateValues && !blend.count(bm->GetString())) {
+        *cut = true;
+      } else {
+        blend.insert(bm->GetString());
+      }
+    }
+  }
+  const auto append_numbers = [out](const std::set<float>& values) {
+    out->push_back('[');
+    bool first = true;
+    for (const float value : values) {
+      if (!first) {
+        out->push_back(',');
+      }
+      first = false;
+      inkbar::json::AppendShortestNumber(out, value);
+    }
+    out->push_back(']');
+  };
+  if (!fill.empty() || !stroke.empty()) {
+    // The keys and at most 32 numbers.
+    if (!budget->Take(kItemCost + (fill.size() + stroke.size()) * 16)) {
+      *cut = true;
+      return;
+    }
+    AppendNextKey(out, "appearanceAlpha");
+    out->push_back('{');
+    AppendKey(out, "fill");
+    append_numbers(fill);
+    AppendNextKey(out, "stroke");
+    append_numbers(stroke);
+    out->push_back('}');
+  }
+  if (!blend.empty()) {
+    if (!budget->Take(kItemCost)) {
+      *cut = true;
+      return;
+    }
+    AppendNextKey(out, "appearanceBlend");
+    out->push_back('[');
+    bool first = true;
+    for (const ByteString& name : blend) {
+      if (!first) {
+        out->push_back(',');
+      }
+      first = false;
+      AppendFileName(out, name, budget, cut);
+    }
+    out->push_back(']');
+  }
+}
+
+// ,"appearanceForms":true when the stream "appearanceAlpha" and
+// "appearanceBlend" are read from paints a form XObject with Do, so those
+// facts may not cover every graphics state the appearance uses. Read by
+// StyleReader::PaintsForm with the report's style work; a stream it could
+// not read within its limits sets |*cut|.
+void AppendAppearanceForms(std::string* out,
+                           Context* context,
+                           const CPDF_Dictionary* annot,
+                           Budget* budget,
+                           bool* cut) {
+  RetainPtr<const CPDF_Object> ap_object = EntryFor(annot, "AP");
+  const CPDF_Dictionary* ap = ap_object ? ap_object->AsDictionary() : nullptr;
+  RetainPtr<const CPDF_Object> normal = EntryFor(ap, "N");
+  const CPDF_Stream* stream = normal ? normal->AsStream() : nullptr;
+  if (!stream) {
+    return;
+  }
+  const std::optional<bool> paints =
+      StyleReader(context->page_resources.Get(), &context->style_work,
+                  &context->style_decode)
+          .PaintsForm(stream);
+  if (!paints.has_value()) {
+    *cut = true;
+    return;
+  }
+  if (!paints.value()) {
+    return;
+  }
+  if (!budget->Take(kItemCost)) {
+    *cut = true;
+    return;
+  }
+  AppendNextKey(out, "appearanceForms");
+  out->append("true");
+}
+
+// Whether a text string's bytes hold a language escape (ISO 32000-2
+// 7.9.2.2), which PDFium's decoding takes out: in UTF-16 with a byte order
+// mark, a code unit U+001B; in UTF-8 with one, or in PDFDocEncoding, a byte
+// 0x1B. The code that follows is not read.
+bool HasLanguageEscape(const ByteString& bytes) {
+  const pdfium::span<const uint8_t> data = bytes.unsigned_span();
+  const bool big = data.size() >= 2 && data[0] == 0xFE && data[1] == 0xFF;
+  const bool little = data.size() >= 2 && data[0] == 0xFF && data[1] == 0xFE;
+  if (big || little) {
+    for (size_t i = 2; i + 1 < data.size(); i += 2) {
+      if ((big && data[i] == 0x00 && data[i + 1] == 0x1B) ||
+          (little && data[i] == 0x1B && data[i + 1] == 0x00)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return std::find(data.begin(), data.end(), uint8_t{0x1B}) != data.end();
+}
+
+// ,"textEscapes":[...]: which of the annotation's own text strings /Contents,
+// /T, /Subj, /RC and /DS hold a language escape, in that order; absent when
+// none does.
+void AppendTextEscapes(std::string* out,
+                       const CPDF_Dictionary* annot,
+                       Budget* budget,
+                       bool* cut) {
+  std::string names;
+  for (const char* key : {"Contents", "T", "Subj", "RC", "DS"}) {
+    RetainPtr<const CPDF_Object> value = EntryFor(annot, key);
+    if (!value || !value->IsString() ||
+        !HasLanguageEscape(value->GetString())) {
+      continue;
+    }
+    if (!names.empty()) {
+      names.push_back(',');
+    }
+    names.push_back('"');
+    names.append(key);
+    names.push_back('"');
+  }
+  if (names.empty()) {
+    return;
+  }
+  if (!budget->Take(kItemCost)) {
+    *cut = true;
+    return;
+  }
+  AppendNextKey(out, "textEscapes");
+  out->push_back('[');
+  out->append(names);
+  out->push_back(']');
+}
+
 // Writes as much of the entry as |budget| allows, and says "truncated" when
 // it cut anything.
 void AppendAnnot(std::string* out,
@@ -658,6 +1045,13 @@ void AppendAnnot(std::string* out,
   AppendTextFor(out, annot, "M", "modified", budget, &cut);
   AppendNameFor(out, annot, "Name", "icon", budget, &cut);
   AppendNameFor(out, annot, "IT", "intent", budget, &cut);
+  AppendNameFor(out, annot, "RT", "replyType", budget, &cut);
+  if (const CPDF_Number* rotate = ToNumber(EntryFor(annot, "Rotate").Get())) {
+    if (rotate->IsInteger() || std::isfinite(rotate->GetNumber())) {
+      AppendNextKey(out, "rotate");
+      AppendNumber(out, rotate);
+    }
+  }
   RetainPtr<const CPDF_Object> irt = annot->GetObjectFor("IRT");
   if (irt && irt->IsReference()) {
     AppendNextKey(out, "inReplyTo");
@@ -725,6 +1119,12 @@ void AppendAnnot(std::string* out,
   AppendNameFor(out, annot, "LE", "lineEnding", budget, &cut);
   AppendDefaultAppearanceFont(out, context->doc, annot, budget, &cut);
   AppendAppearanceText(out, context, annot, budget, &cut);
+  AppendGraphicsStates(out, annot, budget, &cut);
+  AppendAppearanceForms(out, context, annot, budget, &cut);
+  AppendTextFor(out, annot, "DS", "defaultStyle", budget, &cut);
+  AppendTextEscapes(out, annot, budget, &cut);
+  AppendRichText(out, context, annot, budget, &cut);
+  AppendKeys(out, annot, budget, &cut);
   if (cut) {
     AppendNextKey(out, "truncated");
     out->append("true");

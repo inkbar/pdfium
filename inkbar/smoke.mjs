@@ -12,7 +12,7 @@ assert.ok(pdfPath, 'usage: node inkbar/smoke.mjs <one-page.pdf>')
 
 const exportsUrl = new URL('./out/exports.txt', import.meta.url)
 const names = readFileSync(fileURLToPath(exportsUrl), 'utf8').split('\n').filter(Boolean)
-assert.equal(names.length, 113)
+assert.equal(names.length, 117)
 
 const m = await createModule()
 for (const name of names) {
@@ -751,18 +751,11 @@ function addMark(page, [l, b, r, t]) {
   return mark
 }
 
-function setData(annot, json) {
-  const bytes = Buffer.from(json, 'latin1')
-  const ptr = heapBytes(bytes)
-  assert.equal(m._INK_Annot_SetData(annot, ptr, bytes.length), 1)
-  m._free(ptr)
-}
-
-function applyPage(doc, page, marks, ownLocked) {
+function applyPage(doc, page, marks) {
   const marksPtr = m._malloc(Math.max(marks.length * 4, 4))
   m.HEAPU32.set(marks, marksPtr / 4)
   const out = m._malloc(8)
-  const result = m._INK_Redact_ApplyPage(doc, page, marks.length ? marksPtr : 0, marks.length, ownLocked ? 1 : 0, out, out + 4)
+  const result = m._INK_Redact_ApplyPage(doc, page, marks.length ? marksPtr : 0, marks.length, out, out + 4)
   const removed = m.HEAPU32[out / 4]
   const left = m.HEAPU32[out / 4 + 1]
   m._free(out)
@@ -856,84 +849,26 @@ function nestedFormsPdf(levels) {
   assert.deepEqual(before.rect, SECRET_RECT)
   assert.ok(before.textChars > 0, `text under the region: ${JSON.stringify(before)}`)
   assert.equal(before.paths + before.imagesNotBlank + before.patternContent, 0)
-  // Only the mark carrying /INKB_Gloss is applied with own_locked; the other stays.
+  // Only the mark named is applied; the other stays.
   let outcome
   const applied = editPage(source, (doc, page) => {
-    const own = addMark(page, SECRET_RECT)
-    setData(own, '{"v":1}')
+    const named = addMark(page, SECRET_RECT)
     const other = addMark(page, BETA_RECT)
     const candidates = inspectPage(doc, 0, [])
     assert.equal(candidates.filter((c) => c.kind === 'redact-annotation' && c.textChars > 0).length, 2, JSON.stringify(candidates))
-    m._FPDFPage_CloseAnnot(own)
     m._FPDFPage_CloseAnnot(other)
-    outcome = applyPage(doc, page, [], true)
-    assert.deepEqual(applyPage(doc, page, [], true), { result: 0, removed: 0, left: 1 }, 'a second apply found something')
-    assert.deepEqual(applyPage(doc, page, [], false), { result: 0, removed: 0, left: 1 }, 'nothing named, nothing applied')
+    outcome = applyPage(doc, page, [named])
+    m._FPDFPage_CloseAnnot(named)
+    assert.deepEqual(applyPage(doc, page, []), { result: 0, removed: 0, left: 1 }, 'nothing named, nothing applied')
   })
   assert.deepEqual(outcome, { result: 1, removed: 0, left: 1 })
   withDoc(applied, (doc) => {
     const [secret, beta] = inspectPage(doc, 0, [SECRET_RECT, BETA_RECT])
     assert.equal(secret.textChars, 0, `text left under the applied mark: ${JSON.stringify(secret)}`)
-    assert.ok(beta.textChars > 0, 'the mark without /INKB_Gloss was applied')
+    assert.ok(beta.textChars > 0, 'the mark not named was applied')
     const left = inspectPage(doc, 0, []).filter((c) => c.kind === 'redact-annotation')
     assert.equal(left.length, 1, 'the unapplied mark is not a candidate')
   })
-}
-
-// lists the quads of the page's own marks
-{
-  withDoc(onePagePdf(textContent), (doc) => {
-    const page = m._FPDF_LoadPage(doc, 0)
-    const twoQuads = addMark(page, [45, 95, 100, 125])
-    const second = m._malloc(32)
-    m.HEAPF32.set(quadOf([110, 95, 230, 125]), second / 4)
-    assert.equal(m._FPDFAnnot_AppendAttachmentPoints(twoQuads, second), 1)
-    m._free(second)
-    setData(twoQuads, '{"v":1}')
-    const foreign = addMark(page, [245, 95, 360, 125])
-    const rectOnly = m._FPDFPage_CreateAnnot(page, FPDF_ANNOT_REDACT)
-    const rect = m._malloc(16)
-    m.HEAPF32.set([10, 40, 30, 20], rect / 4)
-    assert.equal(m._FPDFAnnot_SetRect(rectOnly, rect), 1)
-    m._free(rect)
-    setData(rectOnly, '{"v":1}')
-    assert.equal(m._INK_Redact_OwnLockedQuads(doc, page, 0, 0), 3, 'the count-only call')
-    const out = m._malloc(3 * 32)
-    assert.equal(m._INK_Redact_OwnLockedQuads(doc, page, out, 3), 3)
-    const quads = [...m.HEAPF32.slice(out / 4, out / 4 + 24)]
-    assert.deepEqual(quads, [...quadOf([45, 95, 100, 125]), ...quadOf([110, 95, 230, 125]), ...quadOf([10, 20, 30, 40])])
-    assert.equal(m._INK_Redact_OwnLockedQuads(doc, page, out, 1), 3, 'a short buffer still gets the total')
-    // 2^29 + 1 quads of 8 floats would wrap a 32-bit size.
-    assert.equal(m._INK_Redact_OwnLockedQuads(doc, page, out, 2 ** 29 + 1), -1, 'a capacity past 2^29 quads')
-    assert.deepEqual([...m.HEAPF32.slice(out / 4, out / 4 + 8)], quadOf([45, 95, 100, 125]))
-    m._free(out)
-    ;[twoQuads, foreign, rectOnly].forEach((a) => m._FPDFPage_CloseAnnot(a))
-    m._FPDF_ClosePage(page)
-  })
-}
-
-// tags the overlay of an own mark that has none of its own
-{
-  const [l, b, r, t] = SECRET_RECT
-  const source = onePagePdf(textContent, { page: '/Annots [6 0 R]' }, [
-    `<< /Type /Annot /Subtype /Redact /Rect [${l} ${b} ${r} ${t}] /QuadPoints [${quadOf(SECRET_RECT).join(' ')}] /IC [0 0 0] /INKB_Gloss 7 0 R >>`,
-    streamObject('', '{"v":1}'),
-  ])
-  let quads
-  const applied = editPage(source, (doc, page) => {
-    const out = m._malloc(32)
-    assert.equal(m._INK_Redact_OwnLockedQuads(doc, page, out, 1), 1)
-    quads = [[...m.HEAPF32.slice(out / 4, out / 4 + 8)]]
-    m._free(out)
-    assert.equal(applyPage(doc, page, [], true).result, 1)
-  })
-  assert.equal(count(applied, '/INKB_Overlay true'), 1, 'the synthesised overlay is not tagged')
-  const [after] = withDoc(applied, (doc) => inspectQuads(doc, 0, quads))
-  assert.deepEqual(
-    [after.textChars, after.imagesNotBlank, after.paths, after.patternContent, after.annotationText, after.annotationImages],
-    [0, 0, 0, 0, 0, 0],
-    `under the own mark after the apply: ${JSON.stringify(after)}`,
-  )
 }
 
 // inspects an image under a region
@@ -951,7 +886,7 @@ function nestedFormsPdf(levels) {
   assert.equal(before.imagesNotBlank, 1, `image under the region: ${JSON.stringify(before)}`)
   const applied = editPage(source, (doc, page) => {
     const mark = addMark(page, under)
-    assert.equal(applyPage(doc, page, [mark], false).result, 1)
+    assert.equal(applyPage(doc, page, [mark]).result, 1)
     m._FPDFPage_CloseAnnot(mark)
   })
   withDoc(applied, (doc) => {
@@ -993,7 +928,7 @@ function nestedFormsPdf(levels) {
   )
   const applied = editPage(source, (doc, page) => {
     const marks = regions.map((r) => addMark(page, r))
-    assert.equal(applyPage(doc, page, marks, false).result, 1)
+    assert.equal(applyPage(doc, page, marks).result, 1)
     marks.forEach((mark) => m._FPDFPage_CloseAnnot(mark))
   })
   assert.ok(applied.toString('latin1').includes('/DCTDecode'), 'the JPEG is no longer a JPEG')
@@ -1067,7 +1002,7 @@ function nestedFormsPdf(levels) {
   assert.deepEqual(before.map((r) => r.imagesNotBlank), [1, 1, 0, 1], `before the apply: ${JSON.stringify(before)}`)
   const applied = editPage(source, (doc, page) => {
     const marks = regions.map((r) => addMark(page, r))
-    assert.equal(applyPage(doc, page, marks, false).result, 1)
+    assert.equal(applyPage(doc, page, marks).result, 1)
     marks.forEach((mark) => m._FPDFPage_CloseAnnot(mark))
   })
   const after = withDoc(applied, (doc) => inspectPage(doc, 0, regions))
@@ -1085,7 +1020,7 @@ function nestedFormsPdf(levels) {
   assert.equal(before.imagesNotBlank, 1, `a solid red image under the region: ${JSON.stringify(before)}`)
   const applied = editPage(source, (doc, page) => {
     const mark = addMark(page, region)
-    assert.equal(applyPage(doc, page, [mark], false).result, 1)
+    assert.equal(applyPage(doc, page, [mark]).result, 1)
     m._FPDFPage_CloseAnnot(mark)
   })
   const [after] = withDoc(applied, (doc) => inspectPage(doc, 0, [region]))
@@ -1123,7 +1058,7 @@ function nestedFormsPdf(levels) {
   assert.deepEqual(before.map((r) => r.imagesNotBlank), [1, 1], `masks under the regions: ${JSON.stringify(before)}`)
   const applied = editPage(source, (doc, page) => {
     const marks = regions.map((r) => addMark(page, r))
-    assert.equal(applyPage(doc, page, marks, false).result, 1)
+    assert.equal(applyPage(doc, page, marks).result, 1)
     marks.forEach((mark) => m._FPDFPage_CloseAnnot(mark))
   })
   const after = withDoc(applied, (doc) => inspectPage(doc, 0, regions))
@@ -1143,7 +1078,7 @@ function nestedFormsPdf(levels) {
   assert.equal(before[1].paths, 1, `shading under the region: ${JSON.stringify(before[1])}`)
   const applied = editPage(source, (doc, page) => {
     const marks = [addMark(page, onPath), addMark(page, onShading)]
-    assert.equal(applyPage(doc, page, marks, false).result, 1)
+    assert.equal(applyPage(doc, page, marks).result, 1)
     marks.forEach((mark) => m._FPDFPage_CloseAnnot(mark))
   })
   withDoc(applied, (doc) => {
@@ -1164,7 +1099,7 @@ function nestedFormsPdf(levels) {
   })
   const applied = editPage(source, (doc, page) => {
     const marks = [addMark(page, [80, 80, 120, 120])]
-    assert.equal(applyPage(doc, page, marks, false).result, 1)
+    assert.equal(applyPage(doc, page, marks).result, 1)
     marks.forEach((mark) => m._FPDFPage_CloseAnnot(mark))
   })
   withDoc(applied, (doc) => {
@@ -1332,26 +1267,6 @@ const clippedAway = (points) => `${roundPath(points)} W n 0 0 400 200 re 3 3 394
   assert.equal(region.paths, 1, `a shading under a matrix that overflows: ${JSON.stringify(region)}`)
 }
 
-// tags a copy of an overlay the file shares with the page
-{
-  const [l, b, r, t] = SECRET_RECT
-  // The own mark's /RO is also drawn by the page, where it shows the text
-  // beside the mark. Tagging the shared stream would hide that text from
-  // the check.
-  const source = onePagePdf(`${textContent.replace('(KEEP-BETA) Tj', '')} /Fm Do`, { page: '/Annots [6 0 R]', resources: '/XObject << /Fm 8 0 R >>' }, [
-    `<< /Type /Annot /Subtype /Redact /Rect [${l} ${b} ${r} ${t}] /QuadPoints [${quadOf(SECRET_RECT).join(' ')}] /RO 8 0 R /INKB_Gloss 7 0 R >>`,
-    streamObject('', '{"v":1}'),
-    streamObject('/Type /XObject /Subtype /Form /BBox [0 0 400 200] /Resources << /Font << /F1 5 0 R >> >>', 'BT /F1 20 Tf 250 100 Td (KEEP-BETA) Tj ET'),
-  ])
-  const [shown] = withDoc(source, (doc) => inspectPage(doc, 0, [BETA_RECT]))
-  assert.ok(shown.textChars > 0, `the shared form's text before the apply: ${JSON.stringify(shown)}`)
-  const applied = editPage(source, (doc, page) => {
-    assert.equal(applyPage(doc, page, [], true).result, 1)
-  })
-  const [beside] = withDoc(applied, (doc) => inspectPage(doc, 0, [BETA_RECT]))
-  assert.ok(beside.textChars > 0, `the shared form's text is hidden from the check: ${JSON.stringify(beside)}`)
-}
-
 // What the apply cannot rewrite: a tiling pattern's cell, a mesh or
 // function-based shading, a soft mask's group, a Type 3 glyph procedure.
 // The apply cuts or clips the object that paints with one and leaves the
@@ -1415,7 +1330,7 @@ function tryApplyMarks(source, rects) {
   let result
   const bytes = editPage(source, (doc, page) => {
     const marks = rects.map((rect) => addMark(page, rect))
-    result = applyPage(doc, page, marks, false).result
+    result = applyPage(doc, page, marks).result
     marks.forEach((mark) => m._FPDFPage_CloseAnnot(mark))
   })
   return { result, bytes }
@@ -1435,7 +1350,7 @@ function unremovableQuad(source, quad) {
 function forceApply(source, rect = PATTERN_MARK) {
   return editPage(source, (doc, page) => {
     const mark = addMark(page, rect)
-    assert.equal(applyPage(doc, page, [mark], false).result, 1)
+    assert.equal(applyPage(doc, page, [mark]).result, 1)
     m._FPDFPage_CloseAnnot(mark)
   })
 }
@@ -1740,15 +1655,6 @@ const zeros = (r) => [r.textChars, r.imagesNotBlank, r.paths, r.patternContent, 
     assert.equal(after, before, `${name}: the refused apply changed the page`)
     assert.equal(count(inflateStreams(forced.bytes), '/Redact'), 1, `${name}: the mark is gone`)
   }
-  // The same for an own mark applied with own_locked.
-  let outcome
-  editPage(patternPage(band, [pageCell]), (doc, page) => {
-    const own = addMark(page, PATTERN_MARK)
-    setData(own, '{"v":1}')
-    m._FPDFPage_CloseAnnot(own)
-    outcome = applyPage(doc, page, [], true)
-  })
-  assert.equal(outcome.result, -1, 'an own mark over a pattern fill was applied')
 }
 
 // refuses a carrier even when the mark covers the whole shape
@@ -1911,17 +1817,6 @@ const zeros = (r) => [r.textChars, r.imagesNotBlank, r.paths, r.patternContent, 
   const clear = [20, 160, 100, 195]
   assert.deepEqual(unremovable(source, [clear, PATTERN_MARK]), [[0, 0, 0, 0], [1, 0, 0, 0]], 'a carrier under the second of two regions')
   assert.equal(tryApplyMarks(source, [clear, PATTERN_MARK]).result, -1, 'an apply whose second mark covers a carrier went ahead')
-  // An explicit mark over nothing and an own mark over the carrier.
-  let outcome
-  editPage(source, (doc, page) => {
-    const own = addMark(page, PATTERN_MARK)
-    setData(own, '{"v":1}')
-    m._FPDFPage_CloseAnnot(own)
-    const explicit = addMark(page, clear)
-    outcome = applyPage(doc, page, [explicit], true)
-    m._FPDFPage_CloseAnnot(explicit)
-  })
-  assert.equal(outcome.result, -1, 'an apply whose own mark covers a carrier went ahead')
   const twice = onePagePdf('q 1 0 0 1 160 70 cm /Fm0 Do Q q 1 0 0 1 200 100 cm /Fm0 Do Q', { resources: '/XObject << /Fm0 7 0 R >>' }, [
     hatchCell,
     streamObject('/Type /XObject /Subtype /Form /BBox [0 0 30 20] /Resources << /Pattern << /P0 6 0 R >> >>', '/Pattern cs /P0 scn 0 0 30 20 re f'),
@@ -2015,7 +1910,7 @@ const zeros = (r) => [r.textChars, r.imagesNotBlank, r.paths, r.patternContent, 
     editPage(onePagePdf(`${content} BT /F1 12 Tf 20 20 Td (KEEP) Tj ET`, { resources: `/Shading << /Sh0 << ${axial} >> >>` }), (doc, page) => {
       loupeOn(doc, page, lens)
       const mark = addMark(page, PATTERN_MARK)
-      assert.equal(applyPage(doc, page, [mark], false).result, 1)
+      assert.equal(applyPage(doc, page, [mark]).result, 1)
       m._FPDFPage_CloseAnnot(mark)
     })
   for (const [name, content, lens] of [
@@ -2032,7 +1927,7 @@ const zeros = (r) => [r.textChars, r.imagesNotBlank, r.paths, r.patternContent, 
     const mark = addMark(page, PATTERN_MARK)
     const overlay = newAppearance(doc, [0, 0, 100, 80], '0 g 0 0 100 80 re f', false)
     assert.equal(m._INK_Redact_SetOverlay(doc, mark, overlay), 1)
-    assert.equal(applyPage(doc, page, [mark], false).result, 1)
+    assert.equal(applyPage(doc, page, [mark]).result, 1)
     m._FPDFPage_CloseAnnot(mark)
     loupeOn(doc, page, lensOnStar)
   })
@@ -2117,7 +2012,7 @@ const zeros = (r) => [r.textChars, r.imagesNotBlank, r.paths, r.patternContent, 
     const mark = addMark(page, PATTERN_MARK)
     const overlay = newAppearance(doc, [0, 0, 100, 80], '0 g 0 0 100 80 re f', false)
     assert.equal(m._INK_Redact_SetOverlay(doc, mark, overlay), 1)
-    assert.equal(applyPage(doc, page, [mark], false).result, 1)
+    assert.equal(applyPage(doc, page, [mark]).result, 1)
     m._FPDFPage_CloseAnnot(mark)
     const loupe = m._FPDFPage_CreateAnnot(page, FPDF_ANNOT_SQUARE)
     const appearance = newAppearance(doc, [260, 150, 390, 195], 'q 0.3 0 0 0.3 260 150 cm /P0 Do Q', false)
@@ -2323,7 +2218,7 @@ const zeros = (r) => [r.textChars, r.imagesNotBlank, r.paths, r.patternContent, 
     for (const trace of [...gone, ...stays]) assert.ok(shows(inflateStreams(source), trace), `${name}: the source lacks ${trace}`)
     const applied = editPage(source, (doc, page) => {
       const mark = addMark(page, PATTERN_MARK)
-      assert.equal(applyPage(doc, page, [mark], false).result, 1)
+      assert.equal(applyPage(doc, page, [mark]).result, 1)
       m._FPDFPage_CloseAnnot(mark)
     })
     const saved = inflateStreams(applied)
@@ -2386,7 +2281,7 @@ const zeros = (r) => [r.textChars, r.imagesNotBlank, r.paths, r.patternContent, 
     const saved = inflateStreams(
       editPage(source, (doc, page) => {
         const mark = addMark(page, PATTERN_MARK)
-        assert.equal(applyPage(doc, page, [mark], false).result, 1)
+        assert.equal(applyPage(doc, page, [mark]).result, 1)
         m._FPDFPage_CloseAnnot(mark)
       }),
     )
@@ -2546,7 +2441,7 @@ const overlaySaved = editPage(onePagePdf(textContent), (doc, page) => {
   const notRedact = newAppearance(doc, [0, 0, 10, 10], '', false)
   assert.equal(m._INK_Redact_SetOverlay(doc, square, notRedact), 0, 'an overlay on a square')
   m._FPDFPage_CloseAnnot(square)
-  assert.equal(applyPage(doc, page, [mark], false).result, 1)
+  assert.equal(applyPage(doc, page, [mark]).result, 1)
   m._FPDFPage_CloseAnnot(mark)
 })
 {
@@ -2622,7 +2517,7 @@ for (const [label, mediaBox, rotate, at, region, lens] of [
     assert.ok(before.textChars > 0, `${label}: page text under the region: ${JSON.stringify(before)}`)
     assert.ok(before.annotationText > 0, `${label}: the loupe's page copy under the region: ${JSON.stringify(before)}`)
     const mark = addMark(page, region)
-    assert.equal(applyPage(doc, page, [mark], false).result, 1)
+    assert.equal(applyPage(doc, page, [mark]).result, 1)
     m._FPDFPage_CloseAnnot(mark)
     // A loupe drawn after the apply copies the redacted page.
     assert.equal(m._INK_Annot_SetAppearance(loupe, lensAppearance()), 1)
@@ -4549,7 +4444,7 @@ const inked = (bytes) => bytes.some((b) => b !== 0)
     assert.equal(annots[5].truncated, true)
     assert.equal(annots[4].truncated, undefined)
     const form = takeJson(m._INK_Form(doc))
-    assert.deepEqual(form, { kind: 'none', needAppearances: false, fields: [], groups: [], fieldsRoot: [], calculationOrder: [], calculationOrderRefs: [], fieldTreeDepth: 0, fieldTreeRevisits: false, tooLarge: false, truncated: false })
+    assert.deepEqual(form, { kind: 'none', needAppearances: false, signatures: [], fields: [], groups: [], fieldsRoot: [], calculationOrder: [], calculationOrderRefs: [], fieldTreeDepth: 0, fieldTreeRevisits: false, tooLarge: false, truncated: false })
     assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), unread), 'a report changed what a save writes')
   })
 }
@@ -5887,6 +5782,12 @@ function savedIds(doc, encrypted = false) {
       assert.equal(field('zz').signature, undefined)
     })
     check('DocMDP', () => assert.deepEqual(form.docMdp, { references: [{ method: 'DocMDP', fields: [], refs: [], p: 1 }] }))
+    check('signatures and their locks ahead of the fields', () => {
+      // Only a signature field is listed: zz's /Lock stays on its own entry.
+      assert.deepEqual(form.signatures, [{ field: 'sig', signature: field('sig').signature, lock: field('sig').lock }])
+      const keys = Object.keys(form)
+      assert.ok(keys.indexOf('docMdp') < keys.indexOf('signatures') && keys.indexOf('signatures') < keys.indexOf('fields'), keys.join(' '))
+    })
     check('values and /PMD from the parent', () => {
       const w = first('box')
       assert.deepEqual([w.valueName, w.defaultValueName, w.paperMetadataInherited, w.pmd], ['Yes', 'Off', true, undefined])
@@ -5903,6 +5804,535 @@ function savedIds(doc, encrypted = false) {
     assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), 'the form report changed what a save writes')
     assert.ok(sameSave(saveWith(doc, 1), before[1]), 'the form report changed what an incremental save writes')
   })
+}
+
+// The keys and rich text of each annotation, and the calls an update in
+// place needs: INK_Annot_RemoveKey, INK_Annot_MoveToEnd and INK_Annot_Popup.
+
+// The annotation report's entries for page |index|.
+const annotsOf = (doc, index) => takeJson(m._INK_Annots_Page(doc, index)).annots
+const removeKey = (annot, key) => withStrings([key], (k) => m._INK_Annot_RemoveKey(annot, k))
+const handleFor = (page, number) => {
+  const annot = m._EPDFPage_GetAnnotByObjectNumber(page, number)
+  assert.notEqual(annot, 0, `no annotation ${number}`)
+  return annot
+}
+// An entry without its place and the given keys.
+const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'index' && !keys.includes(key)))
+
+{
+  // annotation-update.pdf: page 0 holds a square with a key the fork knows
+  // nothing about (/XYZ_Custom), a free text whose /RC is a string and one
+  // whose /RC is a Flate stream; page 1 a note with a pop-up, the pop-up and
+  // a note without one; page 2 values of /Rotate and /RT; page 3 /DS and
+  // appearance graphics states; page 4 language escapes in text. annotation-update-encrypted.pdf is the same file
+  // AES-256 encrypted by qpdf, with an empty user password; qpdf numbered its
+  // objects afresh, so object numbers come from the report.
+  const richText =
+    '<?xml version="1.0"?><body xmlns="http://www.w3.org/1999/xhtml" xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/" xfa:APIVersion="Acrobat:11.0.0" xfa:spec="2.0.2"><p dir="ltr">Hello</p></body>'
+  const streamedText = '<?xml version="1.0"?><body xmlns="http://www.w3.org/1999/xhtml"><p>From a stream</p></body>'
+  const plain = readFileSync(new URL('./testdata/annotation-update.pdf', import.meta.url))
+  const encrypted = readFileSync(new URL('./testdata/annotation-update-encrypted.pdf', import.meta.url))
+  const reports = []
+  for (const [label, bytes, isEncrypted] of [
+    ['plain', plain, false],
+    ['AES-256', encrypted, true],
+  ]) {
+    // Reads only: the report, a pop-up looked up and closed. A save after
+    // them writes what it wrote before (a full save of an AES file draws
+    // fresh IVs, so there only the incremental one is compared).
+    const [first, second] = withPdf(bytes, (doc) => {
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      const pages = [annotsOf(doc, 0), annotsOf(doc, 1)]
+      const page = m._FPDF_LoadPage(doc, 1)
+      const [note, popup, alone] = pages[1].map((a) => handleFor(page, a.objectNumber))
+      const found = m._INK_Annot_Popup(page, note)
+      assert.notEqual(found, 0, `${label}: the note's pop-up`)
+      assert.equal(m._EPDFAnnot_GetObjectNumber(found), pages[1][1].objectNumber, `${label}: the pop-up's object`)
+      m._FPDFPage_CloseAnnot(found)
+      assert.equal(m._INK_Annot_Popup(page, alone), 0, `${label}: a note with no pop-up`)
+      assert.equal(m._INK_Annot_Popup(page, popup), 0, `${label}: a pop-up has none`)
+      assert.equal(m._INK_Annot_Popup(0, note), 0)
+      assert.equal(m._INK_Annot_Popup(page, 0), 0)
+      const other = m._FPDF_LoadPage(doc, 0)
+      assert.equal(m._INK_Annot_Popup(other, note), 0, `${label}: the note asked of another page`)
+      m._FPDF_ClosePage(other)
+      ;[note, popup, alone].forEach((a) => m._FPDFPage_CloseAnnot(a))
+      m._FPDF_ClosePage(page)
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the reads changed what a save writes`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the reads changed what an incremental save writes`)
+      return pages
+    })
+    const [square, free, streamed] = first
+    assert.deepEqual(square.keys, ['C', 'Contents', 'F', 'NM', 'Rect', 'Subtype', 'Type', 'XYZ_Custom'], `${label}: the square's keys`)
+    assert.equal(square.richText, undefined)
+    assert.deepEqual(free.keys, ['Contents', 'DA', 'DS', 'F', 'NM', 'RC', 'Rect', 'Subtype', 'Type'], `${label}: the free text's keys`)
+    assert.equal(free.richText, richText, `${label}: /RC as a string`)
+    assert.equal(streamed.richText, streamedText, `${label}: /RC as a stream`)
+    assert.ok(streamed.keys.includes('RC'))
+    assert.deepEqual(second[0].keys, ['Contents', 'F', 'NM', 'Popup', 'Rect', 'Subtype', 'Type'])
+    for (const entry of [...first, ...second]) assert.equal(entry.truncated, undefined, `${label}: ${JSON.stringify(entry)}`)
+
+    // INK_Annot_RemoveKey takes /RC away; a full save and an incremental one,
+    // each reopened, show it gone and every other key as it was. The keys an
+    // annotation cannot lose are refused.
+    // An incremental save keeps the original bytes and appends to them.
+    const appended = (saved) => assert.ok(saved.length > bytes.length && saved.subarray(0, bytes.length).equals(bytes), `${label}: the incremental save does not start with the original file`)
+    const [removed, removedIncrementally] = withPdf(bytes, (doc) => {
+      const page = m._FPDF_LoadPage(doc, 0)
+      const annot = handleFor(page, free.objectNumber)
+      assert.equal(removeKey(annot, 'RC'), 1, `${label}: /RC removed`)
+      assert.equal(removeKey(annot, 'RC'), 0, `${label}: /RC already gone`)
+      assert.equal(removeKey(annot, 'XYZ_Custom'), 0, `${label}: a key it never had`)
+      for (const key of ['Type', 'Subtype', 'Rect', 'P', 'Parent', '']) assert.equal(removeKey(annot, key), -1, `${label}: removing /${key}`)
+      assert.equal(m._INK_Annot_RemoveKey(annot, 0), -1)
+      assert.equal(withStrings(['RC'], (k) => m._INK_Annot_RemoveKey(0, k)), -1)
+      m._FPDFPage_CloseAnnot(annot)
+      m._FPDF_ClosePage(page)
+      return [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    })
+    appended(removedIncrementally)
+    for (const [how, saved] of [
+      ['full', removed],
+      ['incremental', removedIncrementally],
+    ]) {
+      withPdf(saved, (doc) => {
+        const after = annotsOf(doc, 0)
+        assert.deepEqual(after[1].keys, free.keys.filter((key) => key !== 'RC'), `${label}, ${how} save: the keys after the removal`)
+        assert.equal(after[1].richText, undefined)
+        assert.deepEqual(without(after[1], 'keys'), without(free, 'keys', 'richText'), `${label}, ${how} save: the free text's other entries`)
+        assert.deepEqual([after[0], after[2]], [square, streamed], `${label}, ${how} save: the other annotations`)
+      })
+    }
+    if (!isEncrypted) {
+      assert.equal(count(removed, '/DS(font: Helvetica 12pt; color: #000000)'), 1, '/DS as it was')
+      assert.equal(count(removed, '<?xml'), 0, 'the /RC string is still written')
+    }
+
+    // INK_Annot_SetFringe writes /RD [1 2 3 4] on the square and the free
+    // text; a full save and an incremental one, each reopened, show it as
+    // their "fringe" with every other entry as it was. A negative value, a
+    // NaN and a NULL handle are refused and write nothing.
+    const [fringed, fringedIncrementally] = withPdf(bytes, (doc) => {
+      const page = m._FPDF_LoadPage(doc, 0)
+      const [boxed, text] = [square, free].map((a) => handleFor(page, a.objectNumber))
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      assert.equal(m._INK_Annot_SetFringe(boxed, -1, 2, 3, 4), -1, `${label}: a negative inset`)
+      assert.equal(m._INK_Annot_SetFringe(text, 1, NaN, 3, 4), -1, `${label}: a NaN inset`)
+      assert.equal(m._INK_Annot_SetFringe(text, 1, 2, Infinity, 4), -1, `${label}: an infinite inset`)
+      assert.equal(m._INK_Annot_SetFringe(0, 1, 2, 3, 4), -1, `${label}: a NULL handle`)
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: a refused fringe wrote something`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: a refused fringe wrote something incrementally`)
+      assert.equal(m._INK_Annot_SetFringe(boxed, 1, 2, 3, 4), 1, `${label}: the square's fringe`)
+      assert.equal(m._INK_Annot_SetFringe(text, 1, 2, 3, 4), 1, `${label}: the free text's fringe`)
+      ;[boxed, text].forEach((a) => m._FPDFPage_CloseAnnot(a))
+      m._FPDF_ClosePage(page)
+      return [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    })
+    appended(fringedIncrementally)
+    for (const [how, saved] of [
+      ['full', fringed],
+      ['incremental', fringedIncrementally],
+    ]) {
+      withPdf(saved, (doc) => {
+        const after = annotsOf(doc, 0)
+        for (const [i, entry] of [
+          [0, square],
+          [1, free],
+        ]) {
+          assert.deepEqual(after[i].fringe, [1, 2, 3, 4], `${label}, ${how} save: the fringe of entry ${i}`)
+          assert.deepEqual(after[i].keys, [...entry.keys, 'RD'].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), `${label}, ${how} save: the keys of entry ${i}`)
+          assert.deepEqual(without(after[i], 'fringe', 'keys'), without(entry, 'fringe', 'keys'), `${label}, ${how} save: the other entries of ${i}`)
+        }
+        assert.deepEqual(after[2], streamed, `${label}, ${how} save: the annotation left alone`)
+      })
+    }
+
+    // INK_Annot_MoveToEnd on the first of three: order 2, 3, 1, each object
+    // as it was, after a full save and after an incremental one. The last
+    // one stays where it is and nothing is written; another page's
+    // annotation is refused.
+    const numbers = first.map((a) => a.objectNumber)
+    const [moved, movedIncrementally] = withPdf(bytes, (doc) => {
+      const page = m._FPDF_LoadPage(doc, 0)
+      const handles = numbers.map((n) => handleFor(page, n))
+      assert.equal(m._INK_Annot_MoveToEnd(page, handles[0]), 1, `${label}: moved`)
+      assert.deepEqual(annotsOf(doc, 0).map((a) => a.objectNumber), [numbers[1], numbers[2], numbers[0]])
+      const beforeSecond = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      assert.equal(m._INK_Annot_MoveToEnd(page, handles[0]), 1, `${label}: already last`)
+      assert.deepEqual(annotsOf(doc, 0).map((a) => a.objectNumber), [numbers[1], numbers[2], numbers[0]])
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), beforeSecond[0]), `${label}: a move of the last one wrote something`)
+      assert.ok(sameSave(saveWith(doc, 1), beforeSecond[1]), `${label}: a move of the last one wrote something incrementally`)
+      // The handles still name their annotations.
+      assert.deepEqual(handles.map((h) => m._EPDFAnnot_GetObjectNumber(h)), numbers)
+      const otherPage = m._FPDF_LoadPage(doc, 1)
+      const note = handleFor(otherPage, second[0].objectNumber)
+      assert.equal(m._INK_Annot_MoveToEnd(page, note), 0, `${label}: another page's annotation`)
+      assert.equal(m._INK_Annot_MoveToEnd(0, handles[1]), 0)
+      assert.equal(m._INK_Annot_MoveToEnd(page, 0), 0)
+      m._FPDFPage_CloseAnnot(note)
+      m._FPDF_ClosePage(otherPage)
+      handles.forEach((h) => m._FPDFPage_CloseAnnot(h))
+      m._FPDF_ClosePage(page)
+      return [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    })
+    appended(movedIncrementally)
+    for (const [how, saved] of [
+      ['full', moved],
+      ['incremental', movedIncrementally],
+    ]) {
+      withPdf(saved, (doc) => {
+        const after = annotsOf(doc, 0)
+        assert.deepEqual(after.map((a) => a.objectNumber), [numbers[1], numbers[2], numbers[0]], `${label}, ${how} save: the order after a reopen`)
+        assert.deepEqual(after.map((a) => without(a)), [free, streamed, square].map((a) => without(a)), `${label}, ${how} save: the entries after a reopen`)
+        assert.deepEqual(annotsOf(doc, 1), second, `${label}, ${how} save: the other page`)
+      })
+    }
+    reports.push([first, second])
+  }
+  // Page 2: /Rotate 0, /Rotate 90 and /Rotate as a string; /RT /R, /RT
+  // /Group and /RT as a number. A value of the wrong type is left out and
+  // its key still listed. The report writes nothing.
+  for (const [label, bytes, isEncrypted] of [
+    ['plain', plain, false],
+    ['AES-256', encrypted, true],
+  ]) {
+    withPdf(bytes, (doc) => {
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      const entries = annotsOf(doc, 2)
+      assert.deepEqual(
+        entries.map((a) => [a.rotate, a.replyType, a.keys.includes('Rotate'), a.keys.includes('RT')]),
+        [
+          [0, undefined, true, false],
+          [90, undefined, true, false],
+          [undefined, undefined, true, false],
+          [undefined, 'R', false, true],
+          [undefined, 'Group', false, true],
+          [undefined, undefined, false, true],
+        ],
+        `${label}: rotation and reply type`,
+      )
+      for (const entry of entries) assert.equal(entry.truncated, undefined, `${label}: ${JSON.stringify(entry)}`)
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
+    })
+  }
+  // Page 3: /DS as a string and as a number; appearances whose own
+  // /ExtGState sets /ca, /CA and /BM, has none, is written indirectly (its
+  // /BM an array), sits only in a form the appearance paints (not entered),
+  // and has 65 entries (cut at 64). The report writes nothing.
+  for (const [label, bytes, isEncrypted] of [
+    ['plain', plain, false],
+    ['AES-256', encrypted, true],
+  ]) {
+    withPdf(bytes, (doc) => {
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      const entries = annotsOf(doc, 3)
+      assert.deepEqual(
+        entries.map((a) => [a.defaultStyle, a.appearanceAlpha, a.appearanceBlend, a.truncated]),
+        [
+          ['font: bold 12pt Helvetica', undefined, undefined, undefined],
+          [undefined, undefined, undefined, undefined],
+          [undefined, { fill: [0.5], stroke: [1] }, ['Multiply'], undefined],
+          [undefined, undefined, undefined, undefined],
+          [undefined, { fill: [0.25], stroke: [] }, ['Screen'], undefined],
+          [undefined, undefined, undefined, undefined],
+          [undefined, { fill: [0.5], stroke: [] }, undefined, true],
+        ],
+        `${label}: default style and graphics states`,
+      )
+      assert.ok(entries[1].keys.includes('DS'), `${label}: /DS 5 is still a key`)
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
+    })
+  }
+  // Page 4: language escapes in UTF-16BE text strings: /Contents with "en";
+  // /Contents with "enUS" and /T with "de"; plain text; /Contents that is no
+  // string. The report's text has the escapes taken out.
+  for (const [label, bytes, isEncrypted] of [
+    ['plain', plain, false],
+    ['AES-256', encrypted, true],
+  ]) {
+    withPdf(bytes, (doc) => {
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      const entries = annotsOf(doc, 4)
+      assert.deepEqual(
+        entries.map((a) => [a.textEscapes, a.contents, a.author]),
+        [
+          [['Contents'], 'Hi', undefined],
+          [['Contents', 'T'], 'Hi', 'Anna'],
+          [undefined, 'Plain', 'A'],
+          [undefined, undefined, undefined],
+        ],
+        `${label}: language escapes`,
+      )
+      for (const entry of entries) assert.equal(entry.truncated, undefined, `${label}: ${JSON.stringify(entry)}`)
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
+    })
+  }
+  // Page 5: a line of text, a highlight over it (the first) and one over
+  // nothing (the second), neither with an appearance. INK_Appearance_AddBlend
+  // names a /BM graphics state: yellow multiplied over the text leaves the
+  // glyphs dark, where an opaque yellow covers them. The blend reaches only
+  // what the content paints after its gs and inside its q ... Q.
+  const yellow = '1 1 0 rg'
+  // Pixels with less than half red, between x |left| and |right| inside the
+  // first highlight's band: the glyphs, as yellow multiplied keeps red.
+  const darkIn = (pixels, left, right) => {
+    let n = 0
+    for (let row = pixels.height - 138; row < pixels.height - 62; row++) {
+      for (let x = left; x < right; x++) if (pixels.bytes[(row * pixels.width + x) * 4 + 2] < 128) n++
+    }
+    return n
+  }
+  const zones = [
+    [12, 128],
+    [132, 248],
+    [252, 388],
+  ]
+  const darkZones = (doc, flags = FPDF_ANNOT) => {
+    const pixels = renderPixels(doc, 5, flags)
+    return zones.map(([left, right]) => darkIn(pixels, left, right))
+  }
+  const pixel = (doc, x, y) => {
+    const { bytes, width, height } = renderPixels(doc, 5)
+    const o = ((height - 1 - y) * width + x) * 4
+    return [...bytes.subarray(o, o + 4)]
+  }
+  const addBlend = (a, name, mode) => withStrings([name], (n) => m._INK_Appearance_AddBlend(a, n, mode))
+  const addOpacity = (a, name, fill, stroke) => withStrings([name], (n) => m._INK_Appearance_AddOpacity(a, n, fill, stroke))
+  const install = (doc, index, a) => {
+    const page = m._FPDF_LoadPage(doc, 5)
+    const annot = handleFor(page, annotsOf(doc, 5)[index].objectNumber)
+    assert.equal(m._INK_Annot_SetAppearance(annot, a), 1)
+    m._FPDFPage_CloseAnnot(annot)
+    m._FPDF_ClosePage(page)
+  }
+  const blendFacts = (doc) => annotsOf(doc, 5).map((a) => [a.subtype, a.appearanceBlend, a.appearanceAlpha])
+  const checkBlended = (doc, text, label) => {
+    const [first, second, third] = darkZones(doc)
+    assert.equal(first, text[0], `${label}: the glyphs under the multiplied yellow`)
+    assert.deepEqual([second, third], [0, 0], `${label}: the yellow painted after the scope and after /BM /Normal`)
+    for (const x of [30, 75]) {
+      const [b, g, r] = pixel(doc, x, 30)
+      assert.ok(r > 245 && g > 245 && b > 115 && b < 140, `${label}: yellow at half opacity, multiplied, at ${x}: ${[r, g, b]}`)
+    }
+    assert.deepEqual(
+      blendFacts(doc),
+      [
+        ['Highlight', ['Multiply', 'Normal'], undefined],
+        ['Highlight', ['Multiply'], { fill: [0.5], stroke: [0.5] }],
+      ],
+      `${label}: the blend and opacity facts`,
+    )
+  }
+  for (const [label, bytes] of [
+    ['plain', plain],
+    ['AES-256', encrypted],
+  ]) {
+    const [text, full, incremental] = withPdf(bytes, (doc) => {
+      const text = darkZones(doc, 0)
+      for (const n of text) assert.ok(n > 100, `${label}: the page's text in each zone: ${text}`)
+
+      // An opaque yellow, no blend named: the glyphs are covered.
+      const opaque = newAppearance(doc, [10, 60, 390, 140], `${yellow} 10 60 380 80 re f`, true)
+      install(doc, 0, opaque)
+      assert.deepEqual(darkZones(doc), [0, 0, 0], `${label}: an opaque yellow covers the text`)
+      assert.equal(blendFacts(doc)[0][1], undefined)
+
+      // Multiply inside q ... Q, then plain yellow after the Q, then Multiply
+      // and a later /BM /Normal before the third.
+      const blended = newAppearance(
+        doc,
+        [10, 60, 390, 140],
+        `q /M gs ${yellow} 10 60 120 80 re f Q ${yellow} 130 60 120 80 re f /M gs /N gs ${yellow} 250 60 140 80 re f`,
+        true,
+      )
+      assert.equal(addBlend(blended, 'M', 1), 1)
+      assert.equal(addBlend(blended, 'N', 0), 1)
+      for (const mode of [2, -1]) assert.equal(addBlend(blended, 'X', mode), 0, `${label}: blend mode ${mode}`)
+      for (const bad of ['M 1', '/M', '']) assert.equal(addBlend(blended, bad, 1), 0, `${label}: blend name "${bad}"`)
+      assert.equal(addBlend(0, 'M', 1), 0)
+      install(doc, 0, blended)
+
+      // Blend named before opacity, the two applied in either order.
+      const both = newAppearance(doc, [10, 10, 100, 50], `q /M gs /A gs ${yellow} 10 10 40 40 re f Q q /A gs /M gs ${yellow} 55 10 40 40 re f Q`, true)
+      assert.equal(addBlend(both, 'M', 1), 1)
+      assert.equal(addOpacity(both, 'A', 0.5, 0.5), 1)
+      install(doc, 1, both)
+
+      checkBlended(doc, text, label)
+      return [text, saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    })
+    for (const [kind, file] of [
+      ['full', full],
+      ['incremental', incremental],
+    ]) {
+      withPdf(file, (doc) => checkBlended(doc, text, `${label}, ${kind} save reopened`))
+    }
+  }
+  // Page 6: appearanceForms. A highlight whose appearance paints a form that
+  // sets /BM /Multiply inside it; a square that sets Multiply itself and then
+  // paints that form; one that paints an image only; one with no XObject;
+  // one that names a form but paints only an image and an inline image.
+  // Then the shape of Inkbar's own translucent group (q, the opacity state,
+  // the group form painted with Do, Q), with and without a blend.
+  const formFacts = (doc) => annotsOf(doc, 6).map((a) => [a.subtype, a.appearanceForms, a.appearanceBlend, a.appearanceAlpha, a.truncated])
+  for (const [label, bytes, isEncrypted] of [
+    ['plain', plain, false],
+    ['AES-256', encrypted, true],
+  ]) {
+    withPdf(bytes, (doc) => {
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      assert.deepEqual(
+        formFacts(doc),
+        [
+          ['Highlight', true, undefined, undefined, undefined],
+          ['Square', true, ['Multiply'], undefined, undefined],
+          ['Square', undefined, undefined, undefined, undefined],
+          ['Square', undefined, undefined, undefined, undefined],
+          ['Square', undefined, undefined, undefined, undefined],
+        ],
+        `${label}: appearances that paint forms`,
+      )
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
+
+      const paintGroup = (index, content, blend) => {
+        const outer = newAppearance(doc, [190 + 60 * (index - 3), 10, 240 + 60 * (index - 3), 60], content, false)
+        const inner = newAppearance(doc, [190 + 60 * (index - 3), 10, 240 + 60 * (index - 3), 60], `${yellow} 190 10 50 50 re f`, true)
+        assert.equal(addOpacity(outer, 'A', 0.5, 0.5), 1)
+        if (blend) assert.equal(addBlend(outer, 'M', 1), 1)
+        withStrings(['Fm0'], (name) => assert.equal(m._INK_Appearance_AddForm(outer, name, inner), 1))
+        const page = m._FPDF_LoadPage(doc, 6)
+        const annot = handleFor(page, annotsOf(doc, 6)[index].objectNumber)
+        assert.equal(m._INK_Annot_SetAppearance(annot, outer), 1)
+        m._FPDFPage_CloseAnnot(annot)
+        m._FPDF_ClosePage(page)
+      }
+      paintGroup(3, 'q /A gs /Fm0 Do Q', false)
+      paintGroup(4, 'q /M gs /A gs /Fm0 Do Q', true)
+      assert.deepEqual(
+        formFacts(doc).slice(3),
+        [
+          ['Square', true, undefined, { fill: [0.5], stroke: [0.5] }, undefined],
+          ['Square', true, ['Multiply'], { fill: [0.5], stroke: [0.5] }, undefined],
+        ],
+        `${label}: Inkbar's own translucent group`,
+      )
+    })
+  }
+  // The encrypted twin reports the same, object numbers aside.
+  const unnumbered = (pages) => pages.map((entries) => entries.map((a) => without(a, 'objectNumber', 'generation', 'popupRef', 'parent')))
+  assert.deepEqual(unnumbered(reports[1]), unnumbered(reports[0]))
+}
+
+{
+  // Hostile input: a square of 100,000 keys, listed twice in /Annots; an /RC
+  // stream that inflates past the 1 MB cap; a /Popup that names the
+  // annotation itself, one not in /Annots, one that is no pop-up and one
+  // written inline.
+  const many = Array.from({ length: 100000 }, (_, i) => `/K${i} 0`).join(' ')
+  const note = (popup) => `<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Popup ${popup} >>`
+  const pdf = onePagePdf('', { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 6 0 R 14 0 R 15 0 R 16 0 R]', catalog: '/AcroForm << /Fields [15 0 R] >>' }, [
+    `<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] ${many} >>`,
+    '<< /Type /Annot /Subtype /FreeText /Rect [0 0 10 10] /RC 12 0 R >>',
+    note('8 0 R'),
+    note('13 0 R'),
+    note('11 0 R'),
+    '<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] >>',
+    streamObject('', ' '.repeat(2 * 1024 * 1024)),
+    '<< /Type /Annot /Subtype /Popup /Rect [0 0 10 10] >>',
+    note('<< /Type /Annot /Subtype /Popup /Rect [0 0 10 10] >>'),
+    '<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ed) /Rect [0 0 10 10] /XYZ_Custom 1 >>',
+    '<< /Type /Annot /Subtype /Line /Rect [0 0 10 10] /L [0 0 10 10] >>',
+  ])
+  withPdf(pdf, (doc) => {
+    const before = [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    const started = Date.now()
+    const report = takeJson(m._INK_Annots_Page(doc, 0))
+    assert.ok(Date.now() - started < 5000, `the report took ${Date.now() - started} ms`)
+    const [square, free] = report.annots
+    assert.equal(square.keys.length, 256, 'at most 256 keys')
+    assert.deepEqual(square.keys.slice(0, 4), ['K0', 'K1', 'K10', 'K100'], 'keys in byte order')
+    assert.equal(square.truncated, true, 'a cut key list')
+    assert.equal(report.truncated, false)
+    assert.equal(report.annots.length, 10)
+    assert.equal(free.richText, undefined, 'an /RC stream past the cap')
+    assert.deepEqual(free.keys, ['RC', 'Rect', 'Subtype', 'Type'])
+    assert.equal(free.truncated, undefined)
+    const page = m._FPDF_LoadPage(doc, 0)
+    for (const number of [8, 9, 10, 14]) {
+      const annot = handleFor(page, number)
+      assert.equal(m._INK_Annot_Popup(page, annot), 0, `the /Popup of ${number}`)
+      m._FPDFPage_CloseAnnot(annot)
+    }
+    // A widget keeps every key, a field's and its own alike.
+    const widget = handleFor(page, 15)
+    for (const key of ['T', 'FT', 'V', 'XYZ_Custom', 'Missing']) assert.equal(removeKey(widget, key), -1, `removing a widget's /${key}`)
+    assert.equal(m._INK_Annot_SetFringe(widget, 1, 2, 3, 4), -1, "a widget's fringe")
+    m._FPDFPage_CloseAnnot(widget)
+    const line = handleFor(page, 16)
+    assert.equal(m._INK_Annot_SetFringe(line, 1, 2, 3, 4), -1, "a line's fringe")
+    m._FPDFPage_CloseAnnot(line)
+    // An object listed twice is not moved.
+    const listedTwice = handleFor(page, 6)
+    assert.equal(m._INK_Annot_MoveToEnd(page, listedTwice), 0, 'an object listed twice')
+    m._FPDFPage_CloseAnnot(listedTwice)
+    m._FPDF_ClosePage(page)
+    assert.deepEqual(takeJson(m._INK_Annots_Page(doc, 0)), report)
+    assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), 'the hostile reads changed what a save writes')
+    assert.ok(sameSave(saveWith(doc, 1), before[1]), 'the hostile reads changed what an incremental save writes')
+  })
+}
+
+{
+  // A form of 20,000 text fields whose signature field comes last: the fields
+  // pass the report's budget and are cut, and the signature and its lock are
+  // still reported, ahead of them. signature-last-encrypted.pdf is this file
+  // AES-256 encrypted by qpdf with object streams, with an empty user
+  // password.
+  const fieldCount = 20000
+  const sig = 6 + fieldCount
+  const pdf = buildPdf([
+    `<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [${Array.from({ length: fieldCount + 1 }, (_, i) => `${6 + i} 0 R`).join(' ')}] /SigFlags 3 >> >>`,
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Annots [${sig} 0 R] >>`,
+    '<< >>',
+    '<< >>',
+    ...Array.from({ length: fieldCount }, (_, i) => `<</FT/Tx/T(f${i})>>`),
+    `<< /FT /Sig /T (approval) /Subtype /Widget /Rect [10 10 110 40] /P 3 0 R /V ${sig + 1} 0 R /Lock << /Type /SigFieldLock /Action /Include /Fields [(f0) (f1)] >> >>`,
+    '<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Reference [<< /Type /SigRef /TransformMethod /FieldMDP /TransformParams << /Type /TransformParams /Action /Include /Fields [(f0)] /V /1.2 >> >>] >>',
+  ])
+  const encrypted = readFileSync(new URL('./testdata/signature-last-encrypted.pdf', import.meta.url))
+  for (const [label, bytes] of [
+    ['plain', pdf],
+    ['AES-256', encrypted],
+  ]) {
+    withPdf(bytes, (doc) => {
+      const started = Date.now()
+      const form = takeJson(m._INK_Form(doc))
+      assert.ok(Date.now() - started < 30000, `${label}: the form report took ${Date.now() - started} ms`)
+      assert.equal(form.tooLarge, false, label)
+      assert.equal(form.truncated, true, `${label}: the fields were not cut`)
+      assert.ok(form.fields.length < fieldCount, `${label}: ${form.fields.length} fields`)
+      assert.equal(form.fields.find((f) => f.name === 'approval'), undefined)
+      assert.deepEqual(
+        form.signatures,
+        [
+          {
+            field: 'approval',
+            signature: { references: [{ method: 'FieldMDP', action: 'Include', fields: ['f0'], refs: [] }] },
+            lock: { action: 'Include', fields: ['f0', 'f1'], refs: [] },
+          },
+        ],
+        label,
+      )
+      const keys = Object.keys(form)
+      assert.ok(keys.indexOf('signatures') < keys.indexOf('fields'), keys.join(' '))
+    })
+  }
 }
 
 m._INK_Destroy()

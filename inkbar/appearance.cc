@@ -8,15 +8,19 @@
 #include "inkbar/appearance.h"
 
 #include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 
 #include "core/fpdfapi/edit/cpdf_npagetooneexporter.h"
 #include "core/fpdfapi/page/cpdf_annotcontext.h"
 #include "core/fpdfapi/page/cpdf_image.h"
+#include "core/fpdfapi/page/cpdf_page.h"
 #include "core/fpdfapi/page/ipdf_page.h"
+#include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_boolean.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
@@ -34,6 +38,8 @@
 #include "core/fxcrt/retain_ptr.h"
 #include "core/fxcrt/span.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
+#include "fpdfsdk/epdf_object_helpers.h"
+#include "public/epdf_annot.h"
 
 struct ink_appearance_t {
   CPDF_Document* doc;
@@ -46,6 +52,29 @@ namespace {
 
 constexpr char kDataKey[] = "INKB_Gloss";
 constexpr char kPageCopyKey[] = "INKB_PageCopy";
+// The keys INK_Annot_RemoveKey refuses: without them the dictionary is no
+// annotation (/Type, /Subtype, /Rect), or it loses its page (/P) or the
+// annotation or field it belongs to (/Parent).
+constexpr const char* kKeptKeys[] = {"Type", "Subtype", "Rect", "P", "Parent"};
+
+// The place in |page|'s /Annots of the one entry that is a reference to
+// object |number|; nullopt when no entry is, or more than one.
+std::optional<size_t> ReferencePlace(const CPDF_Page* page, uint32_t number) {
+  RetainPtr<const CPDF_Array> annots = page->GetAnnotsArray();
+  std::optional<size_t> place;
+  for (size_t i = 0; annots && i < annots->size(); ++i) {
+    RetainPtr<const CPDF_Object> entry = annots->GetObjectAt(i);
+    const CPDF_Reference* ref = entry ? entry->AsReference() : nullptr;
+    if (!ref || ref->GetRefObjNum() != number) {
+      continue;
+    }
+    if (place.has_value()) {
+      return std::nullopt;
+    }
+    place = i;
+  }
+  return place;
+}
 
 // The font and page objects a document already holds for appearances, so each
 // base font and page gets one. Forgotten when the document is destroyed.
@@ -269,6 +298,17 @@ int INK_Appearance_AddOpacity(INK_APPEARANCE* a,
   return 1;
 }
 
+int INK_Appearance_AddBlend(INK_APPEARANCE* a, const char* name, int mode) {
+  if (!a || !IsPlainName(name) || (mode != 0 && mode != 1)) {
+    return 0;
+  }
+  ScopedFPDFDocumentView view(FPDFDocumentFromCPDFDocument(a->doc));
+  ResourceDict(a, "ExtGState")
+      ->SetNewFor<CPDF_Dictionary>(name)
+      ->SetNewFor<CPDF_Name>("BM", mode ? "Multiply" : "Normal");
+  return 1;
+}
+
 int INK_Appearance_AddImage(INK_APPEARANCE* a,
                             const char* name,
                             int format,
@@ -394,6 +434,124 @@ int INK_Annot_SetData(FPDF_ANNOTATION annot,
       doc->AddIndirectObject(NewFlateStream(doc, Bytes(json, len)));
   dict->SetNewFor<CPDF_Reference>(kDataKey, doc, objnum);
   return 1;
+}
+
+int INK_Annot_RemoveKey(FPDF_ANNOTATION annot, const char* key) {
+  ScopedFPDFAnnotationView view(annot);
+  CPDF_AnnotContext* context = view.Get();
+  if (!context || !key || !*key) {
+    return -1;
+  }
+  const ByteStringView name(key);
+  for (const char* kept : kKeptKeys) {
+    if (name == kept) {
+      return -1;
+    }
+  }
+  // Asked of the dictionary as it is, so a key that is not there changes
+  // nothing, not even which object a layer holds.
+  const CPDF_Dictionary* current = context->GetAnnotDict();
+  // A widget is often merged with its field, whose keys (/T, /FT, /V, /Kids
+  // and the rest) it would lose: the call is for markup annotations.
+  if (!current || current->GetNameFor("Subtype") == "Widget") {
+    return -1;
+  }
+  if (!current->KeyExist(name)) {
+    return 0;
+  }
+  RetainPtr<CPDF_Dictionary> dict = context->GetMutableAnnotDict();
+  if (!dict) {
+    return -1;
+  }
+  dict->RemoveFor(name);
+  return 1;
+}
+
+int INK_Annot_SetFringe(FPDF_ANNOTATION annot,
+                        float left,
+                        float top,
+                        float right,
+                        float bottom) {
+  ScopedFPDFAnnotationView view(annot);
+  CPDF_AnnotContext* context = view.Get();
+  if (!context) {
+    return -1;
+  }
+  for (const float value : {left, top, right, bottom}) {
+    if (!std::isfinite(value) || value < 0) {
+      return -1;
+    }
+  }
+  // Asked of the dictionary as it is, so a refusal changes nothing.
+  const CPDF_Dictionary* current = context->GetAnnotDict();
+  if (!current) {
+    return -1;
+  }
+  const ByteString subtype = current->GetNameFor("Subtype");
+  if (subtype != "FreeText" && subtype != "Square" && subtype != "Circle" &&
+      subtype != "Caret") {
+    return -1;
+  }
+  RetainPtr<CPDF_Dictionary> dict = context->GetMutableAnnotDict();
+  if (!dict) {
+    return -1;
+  }
+  auto fringe = dict->SetNewFor<CPDF_Array>("RD");
+  for (const float value : {left, top, right, bottom}) {
+    fringe->AppendNew<CPDF_Number>(value);
+  }
+  return 1;
+}
+
+int INK_Annot_MoveToEnd(FPDF_PAGE page, FPDF_ANNOTATION annot) {
+  ScopedFPDFPageView view(page);
+  CPDF_Page* pdf_page = view.Get();
+  CPDF_AnnotContext* context = CPDFAnnotContextFromFPDFAnnotation(annot);
+  if (!pdf_page || !context || !epdf::IsAnnotationOfPage(pdf_page, context)) {
+    return 0;
+  }
+  const CPDF_Dictionary* dict = context->GetAnnotDict();
+  const uint32_t number = dict ? dict->GetObjNum() : 0;
+  if (number == 0) {
+    return 0;
+  }
+  std::optional<size_t> place = ReferencePlace(pdf_page, number);
+  if (!place.has_value()) {
+    return 0;
+  }
+  const size_t count = pdf_page->GetAnnotsArray()->size();
+  if (place.value() + 1 == count) {
+    return 1;
+  }
+  if (count > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return 0;
+  }
+  const int from = static_cast<int>(place.value());
+  return EPDFPage_MoveAnnots(page, &from, 1, static_cast<int>(count) - 1) ? 1
+                                                                          : 0;
+}
+
+FPDF_ANNOTATION INK_Annot_Popup(FPDF_PAGE page, FPDF_ANNOTATION annot) {
+  ScopedFPDFPageView view(page);
+  CPDF_Page* pdf_page = view.Get();
+  CPDF_AnnotContext* context = CPDFAnnotContextFromFPDFAnnotation(annot);
+  if (!pdf_page || !context || !epdf::IsAnnotationOfPage(pdf_page, context)) {
+    return nullptr;
+  }
+  const CPDF_Dictionary* dict = context->GetAnnotDict();
+  RetainPtr<const CPDF_Object> popup =
+      dict ? dict->GetObjectFor("Popup") : nullptr;
+  const CPDF_Reference* ref = popup ? popup->AsReference() : nullptr;
+  const uint32_t number = ref ? ref->GetRefObjNum() : 0;
+  if (number == 0 || number == dict->GetObjNum()) {
+    return nullptr;
+  }
+  RetainPtr<const CPDF_Dictionary> target = ToDictionary(ref->GetDirect());
+  if (!target || target->GetNameFor("Subtype") != "Popup" ||
+      !ReferencePlace(pdf_page, number).has_value()) {
+    return nullptr;
+  }
+  return EPDFPage_GetAnnotByObjectNumber(page, number);
 }
 
 }  // extern "C"

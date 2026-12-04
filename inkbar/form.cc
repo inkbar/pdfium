@@ -1378,6 +1378,70 @@ void AppendDocumentScripts(std::string* out,
   }
 }
 
+// One entry of "signatures" for |dict| when /FT, inherited, is the name Sig
+// and its own /V or its own /Lock is a dictionary: { "field": full name,
+// "signature": Signature, "lock": Lock }, each of the last two as the
+// field's own entry writes it and present when the file has it. Charged
+// kEntryCost and what it writes. Sets |*truncated| when it cut anything, and
+// returns false once the budget is spent: the list ends there.
+// |name| gives the full name; it is asked only of a dictionary listed.
+template <typename Name>
+bool AppendSignature(std::string* out,
+                     const Name& name,
+                     const CPDF_Dictionary* dict,
+                     Budget* budget,
+                     bool* first,
+                     bool* truncated) {
+  RetainPtr<const CPDF_Object> ft =
+      CPDF_FormField::GetFieldAttrForDict(dict, "FT");
+  if (!ft || !ft->IsName() || ft->GetString() != "Sig") {
+    return true;
+  }
+  RetainPtr<const CPDF_Object> signature = EntryFor(dict, "V");
+  RetainPtr<const CPDF_Object> lock = EntryFor(dict, "Lock");
+  const bool has_signature = signature && signature->IsDictionary();
+  const bool has_lock = lock && lock->IsDictionary();
+  if (!has_signature && !has_lock) {
+    return true;
+  }
+  if (!budget->Take(kEntryCost)) {
+    *truncated = true;
+    return false;
+  }
+  const size_t mark = out->size();
+  bool cut = false;
+  if (!*first) {
+    out->push_back(',');
+  }
+  out->push_back('{');
+  AppendKey(out, "field");
+  AppendWideText(out, name(), kMaxTextBytes, budget, &cut);
+  if (has_signature) {
+    AppendNextKey(out, "signature");
+    AppendReferences(out, signature->AsDictionary(), budget, &cut);
+  }
+  if (has_lock) {
+    AppendNextKey(out, "lock");
+    AppendLock(out, lock->AsDictionary(), budget, &cut);
+  }
+  cut = cut || budget->spent();
+  if (cut) {
+    AppendNextKey(out, "truncated");
+    out->append("true");
+  }
+  out->push_back('}');
+  // The budget charges at least what is written; this is a backstop.
+  if (out->size() > kMaxReportBytes / 2) {
+    out->resize(mark);
+    *truncated = true;
+    return false;
+  }
+  *first = false;
+  *truncated = *truncated || cut;
+  // An entry the budget cut ends the list.
+  return !budget->spent();
+}
+
 }  // namespace
 
 extern "C" {
@@ -1428,27 +1492,59 @@ char* INK_Form(FPDF_DOCUMENT doc) {
   // loads, about 19 s for 50,000 fields, so above that it is not loaded.
   const bool too_large =
       tree.too_many || tree.seen.size() + reconciled > kMaxFields;
+  RetainPtr<const CPDF_Array> root_fields =
+      acro_form ? acro_form->GetArrayFor("Fields") : nullptr;
+  // For a form too large to load the walk gives only the signatures of its
+  // first 50,000 dictionaries; "tooLarge" says so, and "truncated" does not.
+  const FieldWalk walk = WalkFields(root_fields.Get());
+  truncated = truncated || (walk.cut && !too_large);
+  // As EPDFForm_LoadModel: the declared tree, then the page sweep.
+  std::unique_ptr<CPDF_InteractiveForm> form;
+  std::set<const CPDF_Dictionary*> declared;
+  size_t count = 0;
+  if (!too_large) {
+    form = std::make_unique<CPDF_InteractiveForm>(pdf);
+    declared = epdf::CollectFieldDicts(*form);
+    epdf::SweepPageWidgets(pdf, form.get());
+    count = epdf::CountFormFields(*form);
+  }
+
+  // Every signature field with a value or a lock, ahead of the fields and
+  // charged first, so a form whose fields pass the budget still gives them:
+  // the fields of PDFium's form, or for a form too large to load, the
+  // dictionaries of the walk.
+  AppendNextKey(&out, "signatures");
+  out.push_back('[');
+  {
+    bool first = true;
+    bool stop = false;
+    for (size_t i = 0; i < count && !stop; ++i) {
+      CPDF_FormField* field = form->GetField(i, WideString());
+      if (field) {
+        stop = !AppendSignature(
+            &out, [field] { return field->GetFullName(); },
+            field->GetFieldDict().Get(), &budget, &first, &truncated);
+      }
+    }
+    for (size_t i = 0; too_large && i < walk.order.size() && !stop; ++i) {
+      const CPDF_Dictionary* dict = walk.order[i].Get();
+      stop = !AppendSignature(
+          &out, [dict] { return CPDF_FormField::GetFullNameForDict(dict); },
+          dict, &budget, &first, &truncated);
+    }
+  }
+  out.push_back(']');
 
   AppendNextKey(&out, "fields");
   out.push_back('[');
   std::map<WideString, int> index_of;
   std::string groups = "[";
-  RetainPtr<const CPDF_Array> root_fields =
-      acro_form ? acro_form->GetArrayFor("Fields") : nullptr;
   if (!too_large) {
-    const FieldWalk walk = WalkFields(root_fields.Get());
-    truncated = truncated || walk.cut;
-    // As EPDFForm_LoadModel: the declared tree, then the page sweep.
-    CPDF_InteractiveForm form(pdf);
-    const std::set<const CPDF_Dictionary*> declared =
-        epdf::CollectFieldDicts(form);
-    epdf::SweepPageWidgets(pdf, &form);
-    const size_t count = epdf::CountFormFields(form);
     int written = 0;
     // Each written field's dictionary and its index in "fields".
     std::map<const CPDF_Dictionary*, int> field_index;
     for (size_t i = 0; i < count; ++i) {
-      CPDF_FormField* field = form.GetField(i, WideString());
+      CPDF_FormField* field = form->GetField(i, WideString());
       if (!field) {
         continue;
       }
