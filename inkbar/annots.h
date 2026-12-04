@@ -62,7 +62,8 @@ extern "C" {
 //     "defaultAppearanceFont": "Helvetica",
 //     "appearanceText": { "fontSize": 12, "color": [0.5], "origin": [x, y],
 //                         "font": "Helvetica", "fontEmbedded": true },
-//     "appearanceStroke": { "color": [0.8, 0, 0], "mixed": true },
+//     "appearanceStroke": { "color": [0.8, 0, 0], "rect": true,
+//                           "mixed": true },
 //     "appearanceAlpha": { "fill": [0.5], "stroke": [1] },
 //     "appearanceBlend": ["Multiply"], "appearanceForms": true,
 //     "defaultStyle": Text,
@@ -211,7 +212,17 @@ extern "C" {
 // forms followed as above: the path has two points or more, or is one point
 // closed onto itself under a round line cap (J, or the /LC of a graphics
 // state) with no clip pending. It is read as the fill colour is, from G,
-// RG, K, CS, SC and SCN: [0] when none was set. "mixed" is true, and
+// RG, K, CS, SC and SCN: [0] when none was set. "rect" is true, and
+// otherwise absent, when that first stroked path, as PDFium builds it, is
+// one closed rectangle and nothing else: one re, or one subpath of four
+// straight sides closed by h or by the operator (s, b, b*), whose sides
+// lie along the axes, within a thousandth of the larger side, once the
+// matrix in force (the appearance's /Matrix, each form's and every cm) is
+// applied, and which has some width and height. A box turned a quarter is
+// one; a box and anything more in the same path, an open outline, a curve
+// and a slanted box are not. Where the rectangle lies against /Rect is not
+// judged. A stroke that is an underline or a leader line has no "rect".
+// "mixed" is true, and
 // otherwise absent, when a later stroke is in a colour with other
 // components or in one that cannot be given; [0] and [0, 0, 0] differ.
 // Absent when nothing is stroked and when the first stroke's colour is in a
@@ -271,11 +282,25 @@ extern "C" {
 // content paints with Do is drawn with, to the depth PDFium draws, each
 // entry resolved when it is a reference. A form is looked up as it is
 // drawn, in the stream's /Resources /XObject, else its parent's, else the
-// page's. Every entry of an /ExtGState in an appearance's or a form's own
-// /Resources counts, whether or not the content uses it with gs. PDFium
-// looks a gs name up in the page's /ExtGState when the resources in force
-// have none, or are the page's: of the page's entries those the content
-// names with gs count, and no others. No font is loaded.
+// page's. Every entry of the /ExtGState in the appearance stream's own
+// /Resources counts, whether or not the content uses it with gs. Of the
+// entries of a form the appearance paints, those count that the form's
+// content, or that of a form drawn with the same resources, names with gs,
+// found as PDFium finds them, and no others: a state a painted form holds
+// and never sets changes nothing drawn. PDFium looks a gs name up in the
+// page's /ExtGState when the resources in force have none, or are the
+// page's: of the page's entries too those the content names with gs count,
+// and no others. No font is loaded.
+// A blend mode other than Normal and Compatible that is set inside an
+// isolated or knockout transparency group does not blend with what is
+// under the annotation. When the appearance stream, or a form it paints,
+// has a /Group whose /S is Transparency and whose /I or /K is true (or a
+// number that is not 0, as PDFium reads /I), and such a blend mode counts
+// from its own content or from a form painted under it, the entry has
+// "truncated": true; the mode is still listed. So has an entry where a
+// form read before is painted again inside such a group and any such mode
+// is listed. A blend set before the group is painted blends the whole
+// group and does not cut the entry.
 // "appearanceAlpha" gives the distinct /ca ("fill") and /CA ("stroke")
 // values, each list in ascending order (one of them may be empty). A
 // number is given as written. A value that is not a number is 0, as PDFium
@@ -292,7 +317,8 @@ extern "C" {
 // For any other annotation only Do, gs and inline images are followed, a
 // stream's content is read only when one of the first 64 entries of its
 // XObject resources is a form, there are more than 64, a gs in it would
-// name a page entry, or its /Pattern resources hold a stream or its /Font
+// name a page entry or a painted form's, or its /Pattern resources hold a
+// stream or its /Font
 // resources a Type 3 font among their first 64 entries, and a form is
 // entered once for the resources it is
 // drawn with (its own, or with none those of each stream that paints it),
