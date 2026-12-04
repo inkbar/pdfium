@@ -5702,7 +5702,7 @@ function savedIds(doc, encrypted = false) {
     streamObject(`/Type /XObject /Subtype /Form ${bbox} /Resources << ${resources} >> ${extra}`, content)
   const freeText = (ap) => `<< /Type /Annot /Subtype /FreeText /Rect [100 100 200 150] /AP << /N ${ap} 0 R >> >>`
   const square = (ap) => `<< /Type /Annot /Subtype /Square /Rect [0 0 50 50] /AP << /N ${ap} 0 R >> >>`
-  const pdfOf = (cases, annot) => {
+  const pdfOf = (cases, annot, pageResources = '') => {
     const extras = []
     const firstExtra = 6 + 2 * cases.length
     const appearances = cases.map((make) => {
@@ -5710,7 +5710,7 @@ function savedIds(doc, encrypted = false) {
       extras.push(...more)
       return appearance
     })
-    return onePagePdf('', { page: `/Annots [${cases.map((_, i) => `${6 + i} 0 R`).join(' ')}]` }, [
+    return onePagePdf('', { resources: pageResources, page: `/Annots [${cases.map((_, i) => `${6 + i} 0 R`).join(' ')}]` }, [
       ...cases.map((make, i) => (make.annot ?? annot)(6 + cases.length + i)),
       ...appearances,
       ...extras,
@@ -5831,11 +5831,16 @@ function savedIds(doc, encrypted = false) {
   const seventeen = Array.from({ length: 17 }, (_, i) => i)
   const numbered = (count, value) => Array.from({ length: count }, (_, i) => `/G${i} << ${value(i)} >>`).join(' ')
   const graphics = [
-    // An infinite /ca and /CA are dropped, a finite neighbour kept.
-    [() => [form(paint(), { resources: states(`/A << /ca ${infinite} /CA -${infinite} >> /B << /ca 0.5 >>`) })], [{ fill: [0.5], stroke: [] }, undefined, undefined, undefined]],
-    [() => [form(paint(), { resources: states(`/A << /ca ${infinite} >>`) })], [undefined, undefined, undefined, undefined]],
-    // An empty /BM name, an empty /BM array and an array that starts with an empty name name no blend.
-    [() => [form(paint(), { resources: states('/A << /BM / >> /B << /BM [] >> /C << /BM [/ /Multiply] >>') })], [undefined, undefined, undefined, undefined]],
+    // An infinite /ca and /CA are the 1 and the 0 PDFium clamps them to.
+    [() => [form(paint(), { resources: states(`/A << /ca ${infinite} /CA -${infinite} >> /B << /ca 0.5 >>`) })], [{ fill: [0.5, 1], stroke: [0] }, undefined, undefined, undefined]],
+    [() => [form(paint(), { resources: states(`/A << /ca ${infinite} >>`) })], [{ fill: [1], stroke: [] }, undefined, undefined, undefined]],
+    // A /ca or /CA that is not a number is 0 to PDFium; one that refers to no object is not there.
+    [() => [form(paint(), { resources: states('/A << /ca /Half /CA (x) >>') })], [{ fill: [0], stroke: [0] }, undefined, undefined, undefined]],
+    [() => [form(paint(), { resources: states('/A << /ca 9999 0 R >>') })], [undefined, undefined, undefined, undefined]],
+    // /BM as a string, and as an array that starts with one.
+    [() => [form(paint(), { resources: states('/A << /BM (Multiply) >> /B << /BM [(Screen) /Darken] >>') })], [undefined, ['Multiply', 'Screen'], undefined, undefined]],
+    // An empty /BM name or string, an empty /BM array and an array that starts with an empty name name no blend.
+    [() => [form(paint(), { resources: states('/A << /BM / >> /B << /BM [] >> /C << /BM [/ /Multiply] >> /D << /BM () >>') })], [undefined, undefined, undefined, undefined]],
     [() => [form(paint(), { resources: states('/A << /BM / /ca 0.5 >> /B << /BM /Screen >>') })], [{ fill: [0.5], stroke: [] }, ['Screen'], undefined, undefined]],
     // 17 distinct values: 16 are kept and the entry is cut. Entries are read in the byte order of their names,
     // so /G9 comes last and its values are the ones left out. 17 entries of one value are not cut.
@@ -5896,11 +5901,11 @@ function savedIds(doc, encrypted = false) {
       ],
       [undefined, ['Overlay'], true, undefined],
     ],
-    // Forms nested past 64 deep are not read, and the entry is cut.
+    // PDFium draws forms 40 deep and leaves the 41st empty: it is not read, and the entry is cut.
     [
       (n) => [
         form('/X Do', { resources: `/XObject << /X ${n} 0 R >>` }),
-        ...Array.from({ length: 69 }, (_, i) => form('/X Do', { resources: `/XObject << /X ${n + i + 1} 0 R >>` })),
+        ...Array.from({ length: 40 }, (_, i) => form('/X Do', { resources: `/XObject << /X ${n + i + 1} 0 R >>` })),
         form(paint(), { resources: states('/A << /BM /Overlay >>') }),
       ],
       [undefined, undefined, true, true],
@@ -5926,6 +5931,271 @@ function savedIds(doc, encrypted = false) {
   assert.deepEqual(
     both.map((a) => [a.appearanceText, a.appearanceStroke, a.appearanceAlpha, a.appearanceBlend, a.appearanceForms, a.truncated]),
     [[helvetica([105, 105]), undefined, { fill: [0.5], stroke: [] }, undefined, true, undefined]],
+  )
+
+  // What PDFium paints, the report reads. Each case is a file of its own
+  // with one annotation: the report's entry, and where a pixel is given the
+  // colour PDFium renders there (blue, green, red), which shows that PDFium
+  // painted what the report read, or left out what it did not.
+  const all = (a) => [a.appearanceText, a.appearanceStroke, a.appearanceAlpha, a.appearanceBlend, a.appearanceForms, a.truncated]
+  const none = [undefined, undefined, undefined, undefined, undefined, undefined]
+  const RED = [0, 0, 255]
+  const GREEN = [0, 255, 0]
+  const BLACK = [0, 0, 0]
+  const WHITE = [255, 255, 255]
+  const red = '1 0 0 rg 0 0 50 50 re f'
+  const box = '/BBox [0 0 50 50]'
+  const boxed = (content, options = {}) => form(content, { bbox: box, ...options })
+  // A form that fills its box red under a /Darken state.
+  const dark = () => boxed(red, { resources: states('/A << /BM /Darken >>') })
+  const darkRead = [undefined, undefined, undefined, ['Darken'], true, undefined]
+  const painting = (content) => (n) => [boxed(content, { resources: `/XObject << /Fm ${n} 0 R >>` }), dark()]
+  const line = '20 w 0 25 m 100 25 l S'
+  const checkDrawn = (rows, annot, at) => {
+    for (const [label, make, expected, pixel, pageResources = ''] of rows) {
+      const pdf = pdfOf([make], annot, pageResources)
+      assert.deepEqual(entriesOf(pdf).map(all), [expected], label)
+      if (!pixel) continue
+      const [x, y] = make.at ?? at
+      const seen = withPdf(pdf, (doc) => pixelAt(doc, x, y).slice(0, 3))
+      assert.ok(seen.every((value, i) => Math.abs(value - pixel[i]) <= 2), `${label}: PDFium rendered ${seen}`)
+    }
+  }
+  const pageStates = '/ExtGState << /GS1 << /ca 0.5 >> /GS2 << /ca 0.25 /BM /Multiply >> >>'
+  const noResources = () => [streamObject(`/Type /XObject /Subtype /Form ${box}`, `/GS2 gs ${red}`)]
+  const anotherParent = (n) => [
+    boxed('/F Do /B Do', { resources: `/XObject << /F ${n} 0 R /B ${n + 1} 0 R >>` }),
+    streamObject(`/Type /XObject /Subtype /Form ${box}`, '/X Do'),
+    boxed('/F Do', { resources: `/XObject << /F ${n} 0 R /X ${n + 2} 0 R >>` }),
+    dark(),
+  ]
+  checkDrawn(
+    [
+      // Do takes its name from a string, literal or hexadecimal.
+      ['a form named by a string', painting('(Fm) Do'), darkRead, RED],
+      ['a form named by a hexadecimal string', painting('<466D> Do'), darkRead, RED],
+      // /Subtype (Form) is a form.
+      [
+        'a form whose subtype is a string',
+        (n) => [boxed('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), streamObject(`/Type /XObject /Subtype (Form) ${box} /Resources << ${states('/A << /BM /Darken >>')} >>`, red)],
+        darkRead,
+        RED,
+      ],
+      // A BI with a keyword other than ID ahead of any data is no image: the content carries on after it.
+      ['a BI with no image', painting('BI q /Fm Do Q'), darkRead, RED],
+      // The data is sized from the image dictionary, so an EI need not stand between white space, and data that
+      // holds one is stepped over whole.
+      ['an EI that ends at a delimiter', painting('BI /W 1 /H 1 /BPC 8 /CS /G ID x EI/Fm Do'), darkRead, RED],
+      ['image data that holds an EI', painting('BI /W 6 /H 1 /BPC 8 /CS /G ID a EI b EI /Fm Do'), darkRead, RED],
+      // A calibrated gray space the resources name is one component for each sample.
+      [
+        'an image in a named calibrated gray space',
+        (n) => [boxed('BI /W 2 /H 1 /BPC 8 /CS /C0 ID ab EI /Fm Do', { resources: `/ColorSpace << /C0 [/CalGray << /WhitePoint [0.9505 1 1.089] >>] >> /XObject << /Fm ${n} 0 R >>` }), dark()],
+        darkRead,
+        RED,
+      ],
+      // An image with a filter, or in a space only loading it would size, stops the walk: the entry is cut.
+      ['an image with a filter', painting('BI /W 1 /H 1 /BPC 8 /CS /G /F /AHx ID 00> EI /Fm Do'), [undefined, undefined, undefined, undefined, undefined, true]],
+      [
+        'an image in a named ICC based space',
+        (n) => [
+          boxed('BI /W 1 /H 1 /BPC 8 /CS /C0 ID abc EI /Fm Do', { resources: `/ColorSpace << /C0 [/ICCBased ${n + 1} 0 R] >> /XObject << /Fm ${n} 0 R >>` }),
+          dark(),
+          streamObject('/N 3', 'no profile'),
+        ],
+        [undefined, undefined, undefined, undefined, undefined, true],
+      ],
+      ['an image whose colour space is an array', painting('BI /W 1 /H 1 /BPC 8 /CS [/Indexed /DeviceRGB 0 <000000>] ID a EI /Fm Do'), [undefined, undefined, undefined, undefined, undefined, true]],
+      // A form with no resources of its own draws with those of each stream that paints it: under the appearance
+      // its /X is nothing, under /B it is the red form.
+      ['a form with no resources under a second parent', anotherParent, darkRead, RED],
+      // gs finds its name in the page's /ExtGState when the resources in force have none, and only then. The
+      // page's entries count when they are named.
+      ['a page state named by a stream with resources', () => [boxed(`/GS1 gs ${red}`)], [undefined, undefined, { fill: [0.5], stroke: [] }, undefined, undefined, undefined], [128, 128, 255], pageStates],
+      ['a page state named by a stream with no resources', noResources, [undefined, undefined, { fill: [0.25], stroke: [] }, ['Multiply'], undefined, undefined], [191, 191, 255], pageStates],
+      ['a page state named by a string', () => [boxed(`(GS1) gs ${red}`)], [undefined, undefined, { fill: [0.5], stroke: [] }, undefined, undefined, undefined], [128, 128, 255], pageStates],
+      [
+        'a page state named in a form',
+        (n) => [boxed('/Fm Do /Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), boxed(`/GS1 gs ${red}`, { resources: '' })],
+        [undefined, undefined, { fill: [0.5], stroke: [] }, undefined, true, undefined],
+        [64, 64, 255],
+        pageStates,
+      ],
+      ['a page state no content names', () => [boxed(red)], none, RED, pageStates],
+      [
+        'a name the resources have states without',
+        () => [boxed(`/GS1 gs ${red}`, { resources: states('/Own << /ca 0.75 >>') })],
+        [undefined, undefined, { fill: [0.75], stroke: [] }, undefined, undefined, undefined],
+        RED,
+        pageStates,
+      ],
+    ],
+    (ap) => `<< /Type /Annot /Subtype /Square /Rect [0 0 50 50] /AP << /N ${ap} 0 R >> >>`,
+    [25, 25],
+  )
+
+  // Operands as PDFium counts and reads them, in a free text. The pixel is
+  // in the middle of the line the content strokes.
+  const stroke = (color) => [undefined, color ? { color } : undefined, undefined, undefined, undefined, undefined]
+  const shown = (style) => [style, undefined, undefined, undefined, undefined, undefined]
+  const lowLine = () => [form('0 1 0 RG 20 w 0 25 m 100 l S')]
+  lowLine.at = [150, 112]
+  const brokenLine = () => [form('0 1 0 RG 20 w 0 25 m /GS1 gs 100 l S')]
+  brokenLine.at = [150, 112]
+  const courier = '<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>'
+  checkDrawn(
+    [
+      // Tf, cs and CS take a string for a name.
+      ['a font named by a string', (n) => [form('BT (F1) 12 Tf 5 5 Td (A) Tj ET', { resources: `/Font << /F1 ${n} 0 R >>` }), courier], shown({ fontSize: 12, color: [0], origin: [105, 105], font: 'Courier' })],
+      ['a stroke space named by a string', () => [form(`(DeviceRGB) CS 1 0 0 SC ${line}`)], stroke([1, 0, 0]), RED],
+      ['a fill space named by a string', () => [form(`(DeviceRGB) cs 0 0 1 sc ${text('5 5 Td (A) Tj')}`)], shown({ fontSize: 10, color: [0, 0, 1], origin: [105, 105], font: 'Helvetica' })],
+      // RG and rg take three operands, K and k four, and are ignored with any other count.
+      ['RG with four operands', () => [form(`1 0 0 0 RG ${line}`)], stroke([0]), BLACK],
+      ['K with three operands', () => [form(`0 1 0 RG 1 0 0 K ${line}`)], stroke([0, 1, 0]), GREEN],
+      ['rg with four operands', () => [form(`1 0 0 0 rg ${text('5 5 Td (A) Tj')}`)], shown(helvetica([105, 105]))],
+      // G and g take the last operand.
+      ['G with two operands', () => [form(`1 0 G ${line}`)], stroke([0]), BLACK],
+      ['g with two operands', () => [form(`0.2 0.5 g ${text('5 5 Td (A) Tj')}`)], shown({ fontSize: 10, color: [0.5], origin: [105, 105], font: 'Helvetica' })],
+      // SC with fewer operands than the space has components changes nothing; with more it takes the last four
+      // and draws with the first of them.
+      ['SC with two operands in RGB', () => [form(`/DeviceRGB CS 0 1 0 SC 1 0 SC ${line}`)], stroke([0, 1, 0]), GREEN],
+      ['SC with five operands in RGB', () => [form(`/DeviceRGB CS 0 0 1 0 0.5 SC ${line}`)], stroke([0, 1, 0]), GREEN],
+      // A CMYK space starts at black.
+      ['the first colour of a CMYK space', () => [form(`/DeviceCMYK CS ${line}`)], stroke([0, 0, 0, 1]), BLACK],
+      // A space PDFium cannot load leaves the space as it was: a calibrated space with no white point.
+      [
+        'a calibrated space with no white point',
+        () => [form(`0 G /C0 CS 1 0.4 0.5 SC ${line}`, { resources: '/ColorSpace << /C0 [/CalRGB << >>] >>' })],
+        stroke([1]),
+        WHITE,
+      ],
+      // m takes two operands. With three there is no path to add the line to.
+      ['m with three operands', () => [form('0 1 0 RG 20 w 5 0 25 m 100 25 l S')], stroke(), WHITE],
+      // After an m PDFium reads path operators without counting operands: l with one number goes to (100, 0).
+      ['l with one operand straight after m', lowLine, stroke([0, 1, 0]), GREEN],
+      // Anything but a number or a path operator ends that: l with one operand is then ignored.
+      ['l with one operand after another operator', brokenLine, stroke(), WHITE],
+      // A point closed onto itself is stroked under a round cap alone.
+      ['a closed point under a round cap', () => [form('1 J 20 w 0 1 0 RG 50 25 m h S')], stroke([0, 1, 0]), GREEN],
+      ['a closed point under a butt cap', () => [form('20 w 0 1 0 RG 50 25 m h S')], stroke(), WHITE],
+      [
+        'a closed point under a round cap a state sets',
+        () => [form('/R gs 20 w 0 1 0 RG 50 25 m h S', { resources: '/ExtGState << /R << /LC 1 >> >>' })],
+        stroke([0, 1, 0]),
+        GREEN,
+      ],
+      // A graphics state sets the font and its size.
+      [
+        'a font a state sets',
+        () => [form('/Big gs BT 5 5 Td (A) Tj ET', { resources: `${font} /ExtGState << /Big << /Font [/F1 14] >> >>` })],
+        shown({ fontSize: 14, color: [0], origin: [105, 105], font: 'Helvetica' }),
+      ],
+      // A stroke in a calibrated or an ICC based space takes its components.
+      [
+        'a stroke in a calibrated RGB space',
+        () => [form(`/C0 CS 0 1 0 SC ${line}`, { resources: '/ColorSpace << /C0 [/CalRGB << /WhitePoint [0.9505 1 1.089] >>] >>' })],
+        stroke([0, 1, 0]),
+      ],
+      [
+        'a stroke in an ICC based space',
+        (n) => [form(`/C0 CS 0.1 0.2 0.3 0.4 SC ${line}`, { resources: `/ColorSpace << /C0 [/ICCBased ${n} 0 R] >>` }), streamObject('/N 4', 'no profile')],
+        stroke([0.1, 0.2, 0.3, 0.4]),
+      ],
+      // No origin for a position that is not finite.
+      ['a text position past the largest float', () => [form(text(`${infinite} 5 Td (A) Tj`))], shown(helvetica())],
+      // A second BT starts the position again, and Td moves within the matrix Tm set.
+      ['a second BT', () => [form('BT /F1 10 Tf 50 30 Td ET BT 5 5 Td (A) Tj ET')], shown(helvetica([105, 105]))],
+      ['Tm and then Td', () => [form(text('2 0 0 2 20 10 Tm 5 5 Td (A) Tj'))], shown({ fontSize: 20, color: [0], origin: [130, 120], font: 'Helvetica' })],
+      // A form that strokes in another colour than its caller makes the stroke mixed.
+      [
+        'a form that strokes in another colour',
+        (n) => [form('1 0 0 RG 0 0 10 10 re S /Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), form('0 0 1 RG 0 0 10 10 re S')],
+        [undefined, { color: [1, 0, 0], mixed: true }, undefined, undefined, true, undefined],
+      ],
+    ],
+    freeText,
+    [150, 125],
+  )
+
+  // PDFium finds a font Tf names by a string: the text renders as with the
+  // name, and not as with a name the resources lack.
+  {
+    const rendered = (operand) =>
+      withPdf(pdfOf([(n) => [form(`BT ${operand} 40 Tf 5 5 Td (A) Tj ET`, { resources: `/Font << /F1 ${n} 0 R >>` }), courier]], freeText), (doc) => renderPixels(doc).bytes)
+    assert.ok(rendered('(F1)').equals(rendered('/F1')), 'a font named by a string rendered unlike the name')
+    assert.ok(!rendered('(F1)').equals(rendered('/Nope')), 'a font named by a string rendered like a missing one')
+  }
+
+  // Forms as deep as PDFium draws them: 40 under the appearance. The font
+  // the innermost names is an object not yet parsed, with dictionaries
+  // nested 60 deep, so the walk is at its deepest when the parser runs. The
+  // 41st form PDFium leaves empty: its text is not the first, the text after
+  // it in the appearance is, and the entry is cut.
+  const nested = `${'<< /A '.repeat(60)}1${' >>'.repeat(60)}`
+  const deepFont = `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Deep ${nested} >>`
+  const chain = (top, length, leaf) => (n) => [
+    form(top, { resources: `${font} /XObject << /X ${n} 0 R >>` }),
+    ...Array.from({ length: length - 1 }, (_, i) => form('/X Do', { resources: `/XObject << /X ${n + i + 1} 0 R >>` })),
+    form(leaf, { resources: `/Font << /F9 ${n + length} 0 R >>` }),
+    deepFont,
+  ]
+  const deepest = chain('/X Do', 40, 'q 1 0 0 rg 0 0 100 50 re f Q BT /F9 10 Tf 5 5 Td (A) Tj ET')
+  deepest.at = [190, 140]
+  const tooDeep = chain(`/X Do ${text('5 5 Td (A) Tj')}`, 41, 'q 1 0 0 rg 0 0 100 50 re f Q BT /F9 20 Tf 50 30 Td (Deep) Tj ET')
+  tooDeep.at = [190, 140]
+  checkDrawn(
+    [
+      ['text 40 forms deep', deepest, [helvetica([105, 105]), undefined, undefined, undefined, true, undefined], RED],
+      ['text 41 forms deep', tooDeep, [helvetica([105, 105]), undefined, undefined, undefined, true, true], WHITE],
+    ],
+    freeText,
+  )
+
+  // A free text whose forms fan out past the report's work gives no text
+  // and no stroke, and is cut: 30 forms that each paint the next twice.
+  {
+    const fan = (n) => [
+      form(`0 0 10 10 re S ${text('5 5 Td (A) Tj')} /X Do /X Do`, { resources: `${font} /XObject << /X ${n} 0 R >>` }),
+      ...Array.from({ length: 29 }, (_, i) => form('/X Do /X Do', { resources: `/XObject << /X ${n + i + 1} 0 R >>` })),
+      form(paint(), { resources: '' }),
+    ]
+    assert.deepEqual(entriesOf(pdfOf([fan], freeText)).map(all), [[undefined, undefined, undefined, undefined, true, true]], 'a free text that spends the work')
+  }
+
+  // One stream as the appearance of a square and of a free text, in either
+  // order: each gets the graphics states, the free text its text and stroke.
+  {
+    const sharedBy = (first, second) =>
+      onePagePdf('', { page: '/Annots [6 0 R 7 0 R]' }, [
+        first(8),
+        second(8),
+        form(`/Fm Do ${text('5 5 Td (A) Tj')} 0 0 10 10 re S`, { resources: `${font} ${states('/A << /ca 0.5 >>')} /XObject << /Fm 9 0 R >>` }),
+        form(paint(), { resources: states('/B << /BM /Darken >>') }),
+      ])
+    const plain = [undefined, undefined, { fill: [0.5], stroke: [] }, ['Darken'], true, undefined]
+    const styled = [helvetica([105, 105]), { color: [0] }, { fill: [0.5], stroke: [] }, ['Darken'], true, undefined]
+    assert.deepEqual(entriesOf(sharedBy(square, freeText)).map(all), [plain, styled], 'a stream shared by a square and then a free text')
+    assert.deepEqual(entriesOf(sharedBy(freeText, square)).map(all), [styled, plain], 'a stream shared by a free text and then a square')
+  }
+
+  // A free text whose /AP /N holds a stream for each state: /AS chooses.
+  for (const [state, expected] of [
+    ['On', helvetica([105, 105])],
+    ['Off', { fontSize: 20, color: [0], origin: [150, 130], font: 'Helvetica' }],
+  ]) {
+    const pdf = onePagePdf('', { page: '/Annots [6 0 R]' }, [
+      `<< /Type /Annot /Subtype /FreeText /Rect [100 100 200 150] /AS /${state} /AP << /N << /On 7 0 R /Off 8 0 R >> >> >>`,
+      form(text('5 5 Td (A) Tj')),
+      form('BT /F1 20 Tf 50 30 Td (B) Tj ET'),
+    ])
+    assert.deepEqual(entriesOf(pdf).map((a) => [a.appearanceText, a.truncated]), [[expected, undefined]], `the appearance of state ${state}`)
+  }
+
+  // 17 distinct /CA values: 16 are kept and the entry is cut.
+  assert.deepEqual(
+    entriesOf(pdfOf([() => [form(paint(), { resources: states(numbered(17, (i) => `/CA 0.${10 + i}`)) })]], square)).map(all),
+    [[undefined, undefined, { fill: [], stroke: seventeen.filter((i) => i !== 9).map((i) => (10 + i) / 100) }, undefined, undefined, true]],
+    'the cap on stroke alpha values',
   )
 
   // The graphics state read and the look for a form are charged to the
