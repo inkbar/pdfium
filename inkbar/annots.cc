@@ -133,6 +133,12 @@ constexpr int kTooDeep = kMaxFormDepth + 1;
 // bytes of it: PDFium's reader builds the image's dictionary and copies its
 // data.
 constexpr size_t kInlineImageWork = 16;
+// The most bytes one report may read ahead of inline images. After a BI the
+// walk, like PDFium, reads on to the first keyword to learn whether an
+// image follows, and comes back when none does, so content can make it
+// read the same bytes over and over. A real image's dictionary is some 100
+// bytes. Once the bytes are spent a walk that meets a BI stops.
+constexpr size_t kMaxLookaheadBytes = 4 * 1024 * 1024;
 // The most graphics states q may hold saved at once over the whole walk of
 // one appearance, the forms it paints included; a real appearance nests a
 // handful. Past it the walk stops and gives no style.
@@ -238,21 +244,23 @@ struct Context {
   // What is left of kMaxStyleWork and of kMaxStyleDecodeBytes.
   size_t style_work = kMaxStyleWork;
   size_t style_decode = kMaxStyleDecodeBytes;
+  size_t style_lookahead = kMaxLookaheadBytes;
   // What is left of kMaxRichTextDecodeBytes.
   size_t rich_text_decode = kMaxRichTextDecodeBytes;
 };
 
-// The page's /Resources, from it or the nearest /Parent that has them, as
-// CPDF_Page finds them.
+// The page's /Resources as CPDF_Page finds them (GetPageAttr()): the first
+// level, from the page up its /Parent chain, whose /Resources is any object
+// gives them, and they are none when that object is no dictionary.
 RetainPtr<const CPDF_Dictionary> PageResources(const CPDF_Dictionary* page) {
   std::set<const CPDF_Dictionary*> seen;
   RetainPtr<const CPDF_Dictionary> level = pdfium::WrapRetain(page);
   for (int depth = 0; level && depth <= inkbar::report::kMaxDepth &&
                       seen.insert(level.Get()).second;
        ++depth) {
-    if (RetainPtr<const CPDF_Dictionary> resources =
-            level->GetDictFor("Resources")) {
-      return resources;
+    if (RetainPtr<const CPDF_Object> resources =
+            level->GetDirectObjectFor("Resources")) {
+      return resources->GetDict();
     }
     level = level->GetDictFor("Parent");
   }
@@ -290,6 +298,8 @@ struct StyleState {
   // Whether the line cap is round: PDFium strokes a closed single point
   // only then.
   bool round_cap = false;
+  // The text rendering mode Tr set, 0 to 7.
+  int text_mode = 0;
 };
 
 struct Operand {
@@ -329,9 +339,8 @@ bool HasFontFile(const CPDF_Dictionary* font) {
   RetainPtr<const CPDF_Dictionary> holder = pdfium::WrapRetain(font);
   if (font->GetByteStringFor("Subtype") == "Type0") {
     RetainPtr<const CPDF_Array> descendants =
-        ToArray(font->GetDirectObjectFor("DescendantFonts"));
-    holder = descendants ? ToDictionary(descendants->GetDirectObjectAt(0))
-                         : nullptr;
+        font->GetArrayFor("DescendantFonts");
+    holder = descendants ? descendants->GetDictAt(0) : nullptr;
   }
   RetainPtr<const CPDF_Dictionary> descriptor =
       holder ? ToDictionary(holder->GetDirectObjectFor("FontDescriptor"))
@@ -364,6 +373,39 @@ bool FontLoads(const CPDF_Dictionary* font) {
   }
   RetainPtr<const CPDF_Object> encoding = font->GetDirectObjectFor("Encoding");
   return encoding && (encoding->IsName() || encoding->IsStream());
+}
+
+// Whether PDFium makes |font| a Type 3 font.
+bool IsType3(const CPDF_Dictionary* font) {
+  return font && font->GetByteStringFor("Subtype") == "Type3";
+}
+
+// Which way the font |font| writes, as PDFium has it once loaded. Only a
+// Type 0 font can write down the page: one whose /Encoding is a name does
+// when the name ends in V, and one whose /Encoding is a stream says so
+// inside the stream, which is not read.
+enum class Writing { kAcross, kDown, kUnknown };
+Writing WritingOf(const CPDF_Dictionary* font) {
+  if (!font || font->GetByteStringFor("Subtype") != "Type0") {
+    return Writing::kAcross;
+  }
+  RetainPtr<const CPDF_Object> encoding = font->GetDirectObjectFor("Encoding");
+  if (!encoding || !encoding->IsName()) {
+    return Writing::kUnknown;
+  }
+  ByteString name = encoding->GetString();
+  if (!name.IsEmpty() && name[0] == '/') {
+    name = name.Substr(1);
+  }
+  if (name.IsEmpty()) {
+    return Writing::kUnknown;
+  }
+  return name.Back() == 'V' ? Writing::kDown : Writing::kAcross;
+}
+
+bool AllFinite(const std::vector<float>& values) {
+  return std::all_of(values.begin(), values.end(),
+                     [](float value) { return std::isfinite(value); });
 }
 
 // Whether a CalGray, CalRGB or Lab dictionary has the white point PDFium
@@ -512,11 +554,13 @@ class AppearanceReader {
                    const CPDF_Dictionary* page_resources,
                    size_t* work,
                    size_t* decode,
+                   size_t* lookahead,
                    bool with_style)
       : doc_(doc),
         page_resources_(page_resources),
         work_(work),
         decode_(decode),
+        lookahead_(lookahead),
         with_style_(with_style) {}
 
   void Read(const CPDF_Stream* stream) {
@@ -542,7 +586,7 @@ class AppearanceReader {
 
   // Whether the walk stopped before the end of the appearance or left out
   // a form deeper than PDFium draws.
-  bool style_cut() const { return stopped_ || deep_skipped_; }
+  bool style_cut() const { return stopped_ || deep_skipped_ || unread_; }
   const std::optional<TextStyle>& text() const { return text_; }
   const StrokeFacts& stroke() const { return stroke_; }
   const StateFacts& states() const { return states_; }
@@ -564,14 +608,25 @@ class AppearanceReader {
     return true;
   }
 
+  // The appearance draws with content the walk does not read: every fact
+  // is cut.
+  void Unread() {
+    unread_ = true;
+    states_.cut = true;
+  }
+
   // Adds the /ca, /CA and /BM of one /ExtGState entry, read as PDFium's
-  // CPDF_AllStates::ProcessExtGS() reads them: a value that is not a number
-  // is alpha 0, an infinite one is the 1 or 0 PDFium clamps it to, and /BM
-  // is a name or a string, or the first entry of an array. At most
+  // CPDF_AllStates::ProcessExtGS() reads them: its keys in order, each told
+  // by its first four bytes, a value that is not a number alpha 0, an
+  // infinite one the 1 or 0 PDFium clamps it to, and /BM a name or a
+  // string, or the first entry of an array. A soft mask that is a
+  // dictionary, and a /Font that names a Type 3 font in |resources|, draw
+  // with content the walk does not read, and cut the facts. At most
   // kMaxGraphicsStates entries are read over the whole walk and
   // kMaxStateValues values kept in each list; past either, or once the work
-  // is spent, the facts are cut. Each entry is charged kResourceWork.
-  void AddState(const CPDF_Object* entry) {
+  // is spent, the facts are cut. Each entry is charged kResourceWork and a
+  // unit for each of its keys.
+  void AddState(const CPDF_Object* entry, const CPDF_Dictionary* resources) {
     if (states_.read == kMaxGraphicsStates || !Work(kResourceWork)) {
       states_.cut = true;
       return;
@@ -582,10 +637,7 @@ class AppearanceReader {
       return;
     }
     const auto add_number = [this](std::set<float>* values,
-                                   RetainPtr<const CPDF_Object> object) {
-      if (!object) {
-        return;
-      }
+                                   const CPDF_Object* object) {
       float value = object->GetNumber();
       if (std::isnan(value)) {
         return;
@@ -599,23 +651,66 @@ class AppearanceReader {
       }
       values->insert(value);
     };
-    add_number(&states_.fill, state->GetDirectObjectFor("ca"));
-    add_number(&states_.stroke, state->GetDirectObjectFor("CA"));
-    RetainPtr<const CPDF_Object> bm = state->GetDirectObjectFor("BM");
-    if (!bm) {
-      return;
+    CPDF_DictionaryLocker locker(state);
+    for (const auto& item : locker) {
+      if (!Work(1)) {
+        states_.cut = true;
+        return;
+      }
+      RetainPtr<const CPDF_Object> value =
+          item.second ? item.second->GetDirect() : nullptr;
+      if (!value) {
+        continue;
+      }
+      switch (item.first.GetID()) {
+        case FXBSTR_ID('c', 'a', 0, 0):
+          add_number(&states_.fill, value.Get());
+          break;
+        case FXBSTR_ID('C', 'A', 0, 0):
+          add_number(&states_.stroke, value.Get());
+          break;
+        case FXBSTR_ID('B', 'M', 0, 0): {
+          const CPDF_Array* array = value->AsArray();
+          const ByteString mode =
+              array ? array->GetByteStringAt(0) : value->GetString();
+          // A mode with no characters names no blend mode.
+          if (mode.IsEmpty()) {
+            break;
+          }
+          if (states_.blend.size() == kMaxStateValues &&
+              !states_.blend.count(mode)) {
+            states_.cut = true;
+          } else {
+            states_.blend.insert(mode);
+          }
+          break;
+        }
+        case FXBSTR_ID('S', 'M', 'a', 's'):
+          if (value->IsDictionary()) {
+            Unread();
+          }
+          break;
+        case FXBSTR_ID('F', 'o', 'n', 't'):
+          if (const CPDF_Array* font = value->AsArray()) {
+            if (IsType3(FontFor(resources, font->GetByteStringAt(0)).Get())) {
+              Unread();
+            }
+          }
+          break;
+        default:
+          break;
+      }
     }
-    const CPDF_Array* array = bm->AsArray();
-    const ByteString mode = array ? array->GetByteStringAt(0) : bm->GetString();
-    // A mode with no characters names no blend mode.
-    if (mode.IsEmpty()) {
-      return;
-    }
-    if (states_.blend.size() == kMaxStateValues && !states_.blend.count(mode)) {
-      states_.cut = true;
-    } else {
-      states_.blend.insert(mode);
-    }
+  }
+
+  // The font dictionary the resources content is drawn with hold under
+  // |name|, as PDFium's FindFont() looks it up.
+  RetainPtr<const CPDF_Dictionary> FontFor(const CPDF_Dictionary* resources,
+                                           const ByteString& name) {
+    RetainPtr<const CPDF_Dictionary> fonts = CPDF_Form::ChooseResourcesOfType(
+        resources, page_resources_, "Font");
+    return fonts ? ToDictionary(fonts->GetDirectObjectFor(name.AsStringView()))
+                 : nullptr;
   }
 
   // Adds every entry of the /ExtGState of |resources|, the resources a
@@ -643,7 +738,7 @@ class AppearanceReader {
       }
       RetainPtr<const CPDF_Object> entry =
           item.second ? item.second->GetDirect() : nullptr;
-      AddState(entry.Get());
+      AddState(entry.Get(), resources);
     }
   }
 
@@ -685,11 +780,44 @@ class AppearanceReader {
     return false;
   }
 
+  // Whether the resources content drawn with |resources| uses hold what
+  // the walk does not read into: a tiling pattern (a stream) among the
+  // first kMaxGraphicsStates /Pattern entries or a Type 3 font among the
+  // first of /Font; true as well when either has more entries, and when the
+  // work ran out. The looks and each entry read are charged kResourceWork.
+  bool MayHoldUnread(const CPDF_Dictionary* resources) {
+    for (const char* type : {"Pattern", "Font"}) {
+      if (!Work(kResourceWork)) {
+        return true;
+      }
+      RetainPtr<const CPDF_Dictionary> entries =
+          CPDF_Form::ChooseResourcesOfType(resources, page_resources_, type);
+      if (!entries) {
+        continue;
+      }
+      size_t read = 0;
+      CPDF_DictionaryLocker locker(entries);
+      for (const auto& item : locker) {
+        if (read++ == kMaxGraphicsStates || !Work(kResourceWork)) {
+          return true;
+        }
+        RetainPtr<const CPDF_Object> entry =
+            item.second ? item.second->GetDirect() : nullptr;
+        if (entry && (entry->IsStream() || IsType3(entry->AsDictionary()))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   // Whether content drawn with |resources| has to be read for the graphics
-  // states: it may paint a form, or a gs in it would name a page entry.
+  // states: it may paint a form, a gs in it would name a page entry, or it
+  // may draw with a tiling pattern or a Type 3 font.
   bool NeedsContent(const CPDF_Dictionary* resources) {
     const bool may_paint = MayPaintForm(resources);
-    return may_paint || NamedStates(resources);
+    const bool may_hold = MayHoldUnread(resources);
+    return may_paint || may_hold || NamedStates(resources);
   }
 
   // Steps over an inline image after its BI, as PDFium does. A keyword
@@ -705,13 +833,31 @@ class AppearanceReader {
                            const CPDF_Dictionary* resources) {
     const uint32_t start = parser->GetPos();
     bool exact = true;
+    // The bytes read ahead are taken from the report's allowance, checked
+    // after each element so one read never passes it by more than a stream.
+    const auto read_ahead = [this, parser, start]() {
+      const size_t passed = parser->GetPos() - start;
+      if (passed >= *lookahead_) {
+        *lookahead_ = 0;
+        stopped_ = true;
+        states_.cut = true;
+        return false;
+      }
+      return true;
+    };
+    if (*lookahead_ == 0) {
+      stopped_ = true;
+      states_.cut = true;
+      return false;
+    }
     while (true) {
       const CPDF_StreamParser::ElementType type = parser->ParseNextElement();
-      if (!Work(1)) {
+      if (!Work(1) || !read_ahead()) {
         return false;
       }
       if (type == CPDF_StreamParser::ElementType::kKeyword &&
           parser->GetWord() != "ID") {
+        *lookahead_ -= parser->GetPos() - start;
         parser->SetPos(start);
         return true;
       }
@@ -721,6 +867,9 @@ class AppearanceReader {
       const ByteString key(parser->GetWord().Substr(1));
       RetainPtr<const CPDF_Object> value =
           parser->ReadNextObject(false, false, 0);
+      if (!read_ahead()) {
+        return false;
+      }
       if (!value) {
         continue;
       }
@@ -729,6 +878,7 @@ class AppearanceReader {
         exact = false;
       }
     }
+    *lookahead_ -= parser->GetPos() - start;
     parser->SetPos(start);
     if (exact) {
       CPDF_StreamContentParser::ReadInlineImage(
@@ -946,9 +1096,9 @@ class AppearanceReader {
             operand.object = parser.GetObject();
           }
         }
-        if (!with_style_) {
-          // Only the last operand is needed, for Do and gs.
-          operands.clear();
+        if (!with_style_ && operands.size() == 2) {
+          // Only the last two operands are needed, for Do, gs, scn and Tf.
+          operands.erase(operands.begin());
         } else if (operands.size() == kMaxOperands) {
           operands.erase(operands.begin());
         }
@@ -1058,7 +1208,7 @@ class AppearanceReader {
                      : nullptr;
           if (entry && named_states &&
               named_read_.insert(entry.Get()).second) {
-            AddState(entry.Get());
+            AddState(entry.Get(), resources);
             if (stopped_) {
               return;
             }
@@ -1071,8 +1221,21 @@ class AppearanceReader {
         if (!StepOverInlineImage(&parser, resources)) {
           return;
         }
+      } else if ((op == "scn" || op == "SCN") &&
+                 TilingPattern(resources, last)) {
+        // Its cell is content the walk does not read, and it leaves no
+        // colour to give.
+        Unread();
+        if (with_style_) {
+          *(op == "scn" ? &state.fill : &state.stroke) = {0, {}};
+        }
       } else if (!with_style_) {
-        // Nothing else matters to the graphics states.
+        // Nothing else matters to the graphics states but a Type 3 font,
+        // whose glyphs are content the walk does not read.
+        if (op == "Tf" && count >= 2 &&
+            IsType3(FontFor(resources, StringOf(&operands[count - 2])).Get())) {
+          Unread();
+        }
       } else if (op == "q") {
         if (saved_held_ == kMaxSavedStates) {
           stopped_ = true;
@@ -1107,6 +1270,13 @@ class AppearanceReader {
       } else if (op == "Tz") {
         if (count == 1) {
           state.horz_scale = number(0) / 100;
+        }
+      } else if (op == "Tr") {
+        // PDFium takes the whole part of the number, and a mode from 0 to
+        // 7.
+        const float mode = number(0);
+        if (mode > -1.0f && mode < 8.0f) {
+          state.text_mode = static_cast<int>(mode);
         }
       } else if (op == "Tf") {
         state.font_size = number(0);
@@ -1219,11 +1389,7 @@ class AppearanceReader {
                const ByteString& name,
                bool from_state,
                StyleState* state) {
-    RetainPtr<const CPDF_Dictionary> fonts = CPDF_Form::ChooseResourcesOfType(
-        resources, page_resources_, "Font");
-    RetainPtr<const CPDF_Dictionary> font =
-        fonts ? ToDictionary(fonts->GetDirectObjectFor(name.AsStringView()))
-              : nullptr;
+    RetainPtr<const CPDF_Dictionary> font = FontFor(resources, name);
     if (!font || FontLoads(font.Get())) {
       state->has_font = true;
       state->font = std::move(font);
@@ -1233,18 +1399,57 @@ class AppearanceReader {
     }
   }
 
+  // Whether |last| names a tiling pattern, a stream, in the resources.
+  bool TilingPattern(const CPDF_Dictionary* resources, const Operand* last) {
+    if (!last || last->is_number || last->object) {
+      return false;
+    }
+    RetainPtr<const CPDF_Dictionary> patterns =
+        CPDF_Form::ChooseResourcesOfType(resources, page_resources_,
+                                         "Pattern");
+    RetainPtr<const CPDF_Object> pattern =
+        patterns ? patterns->GetDirectObjectFor(last->name.AsStringView())
+                 : nullptr;
+    return pattern && pattern->IsStream();
+  }
+
   // What gs takes from the graphics state dictionary |entry| that the style
-  // depends on: /Font [name size] and whether /LC is the round cap.
+  // depends on, as CPDF_AllStates::ProcessExtGS() takes it: the keys in
+  // order, each told by its first four bytes, so /Fontx is a /Font too and
+  // the last such key wins. /Font [name size] sets the font, /LC the line
+  // cap. Each key is charged a unit.
   void ApplyState(const CPDF_Dictionary* entry,
                   const CPDF_Dictionary* resources,
                   StyleState* state) {
-    if (RetainPtr<const CPDF_Array> font =
-            ToArray(entry->GetDirectObjectFor("Font"))) {
-      state->font_size = font->GetFloatAt(1);
-      SetFont(resources, font->GetByteStringAt(0), /*from_state=*/true, state);
-    }
-    if (RetainPtr<const CPDF_Object> cap = entry->GetDirectObjectFor("LC")) {
-      state->round_cap = cap->GetInteger() == 1;
+    CPDF_DictionaryLocker locker(entry);
+    for (const auto& item : locker) {
+      if (!Work(1)) {
+        return;
+      }
+      RetainPtr<const CPDF_Object> value =
+          item.second ? item.second->GetDirect() : nullptr;
+      if (!value) {
+        continue;
+      }
+      switch (item.first.GetID()) {
+        case FXBSTR_ID('F', 'o', 'n', 't'):
+          if (const CPDF_Array* font = value->AsArray()) {
+            state->font_size = font->GetFloatAt(1);
+            SetFont(resources, font->GetByteStringAt(0), /*from_state=*/true,
+                    state);
+          }
+          break;
+        case FXBSTR_ID('L', 'C', 0, 0):
+          state->round_cap = value->GetInteger() == 1;
+          break;
+        case FXBSTR_ID('S', 'M', 'a', 's'):
+          if (value->IsDictionary()) {
+            Unread();
+          }
+          break;
+        default:
+          break;
+      }
     }
   }
 
@@ -1277,18 +1482,43 @@ class AppearanceReader {
           break;
         }
       }
-      if (kerning != 0 && (state->has_font || !any_string)) {
+      // Numbers alone move the position across. Ahead of a string they
+      // move it the way the font writes, once there is a font; where that
+      // cannot be told the position is not known until an operator sets
+      // it again.
+      const Writing writing =
+          any_string ? WritingOf(state->font.Get()) : Writing::kAcross;
+      if (kerning == 0 || (any_string && !state->has_font)) {
+        // Nothing moves.
+      } else if (writing == Writing::kAcross) {
         state->text_pos.x -=
             kerning * state->font_size / 1000 * state->horz_scale;
+      } else if (writing == Writing::kDown) {
+        state->text_pos.y -= kerning * state->font_size / 1000;
+      } else {
+        state->text_pos.x = NAN;
       }
     }
-    if (!shows || !state->has_font || text_.has_value()) {
+    if (!shows || !state->has_font) {
+      return;
+    }
+    if (IsType3(state->font.Get())) {
+      Unread();
+    }
+    if (text_.has_value()) {
       return;
     }
     text_.emplace();
+    if (std::isnan(state->text_pos.x)) {
+      unread_ = true;
+    }
     text_->font_size =
         state->font_size * (state->text_matrix * state->ctm).GetYUnit();
-    text_->color = state->fill.values;
+    // The fill colour is the text's only in a mode that fills. PDFium fills
+    // a Type 3 font's text whatever the mode.
+    if (state->text_mode % 2 == 0 || IsType3(state->font.Get())) {
+      text_->color = state->fill.values;
+    }
     text_->origin = state->ctm.Transform(state->text_matrix.Transform(
         CFX_PointF(state->text_pos.x, state->text_pos.y + state->rise)));
     if (state->font) {
@@ -1336,7 +1566,8 @@ class AppearanceReader {
     RetainPtr<const CPDF_Object> space;
     size_t device = 0;
     if (name == "Pattern") {
-      color->components = 0;
+      // PDFium makes the colour a pattern with none set and draws nothing.
+      *color = {0, {}};
       return;
     }
     if (name == "DeviceGray") {
@@ -1356,6 +1587,7 @@ class AppearanceReader {
     }
     // -1 keeps the space, 0 leaves its colours unknown.
     int components = static_cast<int>(device);
+    bool pattern = false;
     if (space) {
       components = -1;
       // PDFium reads [x] as x; a few levels cover any real file.
@@ -1379,6 +1611,7 @@ class AppearanceReader {
           components = 4;
         } else if (stock == "Pattern") {
           components = 0;
+          pattern = true;
         }
       } else if (const CPDF_Array* array = space->AsArray()) {
         RetainPtr<const CPDF_Object> family = array->GetDirectObjectAt(0);
@@ -1416,8 +1649,11 @@ class AppearanceReader {
             case FXBSTR_ID('I', 0, 0, 0):
             case FXBSTR_ID('S', 'e', 'p', 'a'):
             case FXBSTR_ID('D', 'e', 'v', 'i'):
+              components = 0;
+              break;
             case FXBSTR_ID('P', 'a', 't', 't'):
               components = 0;
+              pattern = true;
               break;
             default:
               break;
@@ -1429,12 +1665,17 @@ class AppearanceReader {
       return;
     }
     color->components = static_cast<size_t>(components);
+    if (pattern) {
+      // As above: a pattern space starts with no pattern.
+      color->values.clear();
+    }
   }
 
   CPDF_Document* const doc_;
   const CPDF_Dictionary* const page_resources_;
   size_t* const work_;
   size_t* const decode_;
+  size_t* const lookahead_;
   const bool with_style_;
   // The states q holds saved over the whole walk.
   size_t saved_held_ = 0;
@@ -1443,6 +1684,10 @@ class AppearanceReader {
   bool stopped_ = false;
   // A form deeper than PDFium draws was left out.
   bool deep_skipped_ = false;
+  // The appearance draws with content the walk does not read (a tiling
+  // pattern's cell, a Type 3 font's glyphs, a soft mask's group), or its
+  // first text starts where the walk cannot tell.
+  bool unread_ = false;
   // The /ExtGState dictionaries read whole, and the entries gs named.
   std::set<const CPDF_Dictionary*> state_lists_read_;
   std::set<const CPDF_Dictionary*> named_read_;
@@ -1483,6 +1728,7 @@ const Appearance* AppearanceStyle(Context* context,
   if (!appearance->style_read) {
     AppearanceReader reader(context->doc, context->page_resources.Get(),
                             &context->style_work, &context->style_decode,
+                            &context->style_lookahead,
                             /*with_style=*/true);
     reader.Read(appearance->stream.Get());
     appearance->style_read = true;
@@ -1504,6 +1750,7 @@ const StateFacts& AppearanceStates(Context* context,
   if (!appearance->states.has_value()) {
     AppearanceReader reader(context->doc, context->page_resources.Get(),
                             &context->style_work, &context->style_decode,
+                            &context->style_lookahead,
                             /*with_style=*/false);
     reader.Read(appearance->stream.Get());
     appearance->states = reader.states();
@@ -1608,7 +1855,7 @@ void AppendAppearanceStyle(std::string* out,
       AppendNextKey(&body, "fontSize");
       inkbar::json::AppendShortestNumber(&body, style.font_size);
     }
-    if (!style.color.empty()) {
+    if (!style.color.empty() && AllFinite(style.color)) {
       AppendNextKey(&body, "color");
       AppendColor(&body, style.color);
     }
@@ -1638,7 +1885,7 @@ void AppendAppearanceStyle(std::string* out,
     out->push_back('}');
   }
   const StrokeFacts& stroke = appearance->stroke;
-  if (stroke.seen && !stroke.color.empty()) {
+  if (stroke.seen && !stroke.color.empty() && AllFinite(stroke.color)) {
     // The keys and at most four numbers.
     if (!budget->Take(kItemCost + 4 * 16)) {
       *cut = true;

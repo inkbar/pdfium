@@ -122,7 +122,10 @@ extern "C" {
 // a string that is not empty, TJ with an array that holds one), in content
 // order, the forms it paints with Do followed depth first, each form's
 // resources chosen as PDFium chooses them with the page's /Resources as the
-// fallback. Forms are followed as deep as PDFium draws them: 40 under the
+// fallback. The page's are those CPDF_Page finds: the first level, from the
+// page up its /Parent chain, that has a /Resources of any kind gives them,
+// and they are none when that is no dictionary. Forms are followed as deep
+// as PDFium draws them: 40 under the
 // appearance. PDFium leaves a deeper form empty, so it is not read, the
 // content after it is, and the entry has "truncated": true as another
 // reader may draw it. A form that paints itself is entered again, as
@@ -130,8 +133,10 @@ extern "C" {
 // copy's and the entry has "truncated": true.
 // The content is read as PDFium's content parser reads it. Only q and Q,
 // cm, the text positioning operators (BT, Tm, Td, TD, T*, TL, Ts, Tz and
-// the line moves of ' and "), Tf, gs (for the /Font and the /LC of the
-// state it names), J, the colour operators (g, rg, k, cs, sc, scn and G,
+// the line moves of ' and "), Tf, Tr, gs (for the /Font and the /LC of the
+// state it names, its keys told by their first four bytes and applied in
+// order as PDFium applies them, so /Fontx sets the font too), J, the colour
+// operators (g, rg, k, cs, sc, scn and G,
 // RG, K, CS, SC, SCN), the operators that build, paint and end a path, Do
 // and BI are followed. An operand PDFium reads as a string (the name Do,
 // Tf, gs, cs and CS take) may be a name or a string, and a form's /Subtype
@@ -146,19 +151,31 @@ extern "C" {
 // "fontSize" is the Tf size times the vertical scale (the length of the
 // transformed unit y vector) of the text matrix, then the CTM, then the
 // /Matrix of each form, the appearance's own included, and of the CTM each
-// was painted with. "color" is the fill colour in force there, its
+// was painted with. "color" is the fill colour in force there, given when
+// the text rendering mode Tr set fills (0, 2, 4 or 6; Tr takes the whole
+// part of its number and a mode from 0 to 7). Text in a mode that only
+// strokes, or paints nothing (3 and 7), is still the first text, as PDFium
+// adds a text object for it, and has no "color". The colour is given by its
 // components as set (1, 3 or 4): [0] when none was set, and for sc and scn
 // their numbers, given only for a gray, RGB or CMYK space (device,
-// calibrated or ICC based). cs and CS change the space and not the colour:
-// PDFium paints in the colour there was until an operator sets one, and
-// that colour is given. A cs or CS that names a space the resources lack,
+// calibrated or ICC based), and only when every component is finite. cs
+// and CS change the space and not the colour: PDFium paints in the colour
+// there was until an operator sets one, and that colour is given. The
+// pattern space is the exception: PDFium starts it with no pattern and
+// paints nothing, so no colour is given. A cs or CS that names a space the
+// resources lack,
 // or one PDFium cannot load (a calibrated space with no usable white
 // point), leaves the space as it was too. PDFium tells the family of a
 // colour space by the first four bytes of its name, and so does the walk.
 // "origin" is where that text starts, [x, y] in page user space. The text
 // position is the one Td, TD, T*, ' and " leave, with the leading TL and TD
 // set, raised by Ts, and moved by the numbers a TJ array holds ahead of its
-// first string, scaled by Tz, as PDFium moves horizontal text. It goes
+// first string, as PDFium moves it: across, scaled by Tz, or down the page
+// for a font that writes that way. Only a Type 0 font can: one whose
+// /Encoding is a name does when the name ends in V. One whose /Encoding is
+// a stream says so inside the stream, which is not read, so when such
+// numbers move the first text there is no "origin" and the entry has
+// "truncated": true. It goes
 // through the text matrix, the CTM and the /Matrix of each form, the
 // appearance's own included, and then through the matrix that fits the
 // appearance's /BBox under its /Matrix onto /Rect (ISO 32000-1 12.5.5,
@@ -196,7 +213,8 @@ extern "C" {
 // otherwise absent, when a later stroke is in a colour with other
 // components or in one that cannot be given; [0] and [0, 0, 0] differ.
 // Absent when nothing is stroked and when the first stroke's colour is in a
-// space that is not gray, RGB or CMYK. Text in a stroking rendering mode is
+// space that is not gray, RGB or CMYK, or has a component that is not
+// finite. Text in a stroking rendering mode is
 // not a stroke, and line width, clipping and opacity are not judged.
 // The whole appearance is read for the two keys, the content after the
 // first text included. A stream is read once a report for the free texts
@@ -216,7 +234,18 @@ extern "C" {
 // naming a resource of any other kind (ICC based, indexed, separation and
 // the like) would have to be decoded or its colour space loaded to be
 // sized. The walk stops there. An image is charged 16 units and one for
-// each 64 bytes of it. The walk is
+// each 64 bytes of it. To learn whether an image follows a BI the walk
+// reads ahead to the first keyword, as PDFium does, and comes back when
+// none does. A report reads at most 4 MB ahead that way, counted before
+// each BI and after each element, and a walk that meets a BI once they are
+// spent stops. The walk does not read the cell of a tiling pattern, the
+// glyph procedures of a Type 3 font or the group of a soft mask. When scn
+// or SCN names a pattern that is a stream, when text is shown in a Type 3
+// font, and when a graphics state read or set has an /SMask that is a
+// dictionary or a /Font that names a Type 3 font, the entry has
+// "truncated": true, as what those draw is not in the facts. For an
+// annotation that is no free text the same holds, with a Tf that names a
+// Type 3 font in place of text shown in one. The walk is
 // bounded: a report spends at most 16 Mi units reading appearances (one a
 // token, 1,024 a form stream read, one each 64 bytes stored, 4 each
 // resource dictionary looked for and each entry read from one, see below)
@@ -259,14 +288,17 @@ extern "C" {
 // walk above. For a free text the one walk gives its style and these facts.
 // For any other annotation only Do, gs and inline images are followed, a
 // stream's content is read only when one of the first 64 entries of its
-// XObject resources is a form, there are more than 64, or a gs in it would
-// name a page entry, and a form is entered once for the resources it is
+// XObject resources is a form, there are more than 64, a gs in it would
+// name a page entry, or its /Pattern resources hold a stream or its /Font
+// resources a Type 3 font among their first 64 entries, and a form is
+// entered once for the resources it is
 // drawn with (its own, or with none those of each stream that paints it),
 // however often it is painted. An /ExtGState dictionary is read once for
 // an annotation in either case. The read is charged to the report's 16 Mi
-// units: 4 for each /ExtGState and each XObject dictionary looked for,
-// found or not, and 4 for each entry read from one, beside the cost of the
-// streams read. An appearance or a form that cannot be read within the
+// units: 4 for each /ExtGState, XObject, /Pattern and /Font dictionary
+// looked for, found or not, 4 for each entry read from one and one for each
+// key of a graphics state, beside the cost of the streams read. An
+// appearance or a form that cannot be read within the
 // caps, an inline image that cannot be stepped over, a form nested more
 // than 40 deep, and units that run out give the entry "truncated": true,
 // as the facts may then be incomplete; once the report's units are spent

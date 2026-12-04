@@ -5761,6 +5761,8 @@ function savedIds(doc, encrypted = false) {
         '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /CharProcs << >> /Encoding << /Type /Encoding /Differences [] >> /FirstChar 65 /LastChar 65 /Widths [1] >>',
       ],
       { fontSize: 10, color: [0], origin: [105, 105] },
+      // Its glyphs are content the walk does not read.
+      true,
     ],
     // A font file entry that is no stream is no font file.
     [
@@ -5782,7 +5784,7 @@ function savedIds(doc, encrypted = false) {
   ]
   assert.deepEqual(
     entriesOf(pdfOf(placed.map(([make]) => make), freeText)).map((a) => [a.appearanceText, a.truncated]),
-    placed.map(([, expected]) => [expected, undefined]),
+    placed.map(([, expected, cut]) => [expected, cut]),
     'where appearances place their text',
   )
 
@@ -5803,8 +5805,10 @@ function savedIds(doc, encrypted = false) {
     // A pattern gives no colour; after a plain colour it makes the stroke mixed.
     [() => [form('/Pattern CS /P0 SCN 0 0 10 10 re S', { resources: tiling })], undefined],
     [() => [form('1 0 0 RG 0 0 10 10 re S /Pattern CS /P0 SCN 0 0 10 10 re S', { resources: tiling })], { color: [1, 0, 0], mixed: true }],
-    // A pattern the resources lack changes nothing: the stroke is in the colour there was.
-    [() => [form('1 0 0 RG /Pattern CS /P0 SCN 0 0 10 10 re S')], { color: [1, 0, 0] }],
+    // The pattern space alone leaves no colour, whether or not a pattern the resources lack is then named.
+    [() => [form('1 0 0 RG /Pattern CS /P0 SCN 0 0 10 10 re S')], undefined],
+    // A pattern the resources lack, named in another space, changes nothing.
+    [() => [form('1 0 0 RG /P0 SCN 0 0 10 10 re S')], { color: [1, 0, 0] }],
     // The same colour twice is one colour; grey and RGB black are two.
     [() => [form('1 0 0 RG 0 0 10 10 re S 0 0 5 5 re s 1 0 0 RG 0 0 5 5 re B')], { color: [1, 0, 0] }],
     [() => [form('0 G 0 0 10 10 re S 0 0 0 RG 0 0 5 5 re S')], { color: [0], mixed: true }],
@@ -6285,6 +6289,161 @@ function savedIds(doc, encrypted = false) {
     assert.equal(read[many - 1].truncated, true, 'the last appearance of images')
   }
 
+  // The pattern colour space alone leaves no colour: PDFium paints nothing
+  // until a pattern is set, whatever the colour was.
+  {
+    const blank = withPdf(pdfOf([() => [form('')]], freeText), (doc) => renderPixels(doc).bytes)
+    const hidden = () => [form('1 0 0 rg /Pattern cs BT /F1 40 Tf 10 30 Td (HHHH) Tj ET')]
+    assert.deepEqual(entriesOf(pdfOf([hidden], freeText)).map(all), [shown({ fontSize: 40, origin: [110, 130], font: 'Helvetica' })], 'text in the pattern space')
+    assert.ok(withPdf(pdfOf([hidden], freeText), (doc) => renderPixels(doc).bytes).equals(blank), 'PDFium rendered text in the pattern space')
+    checkDrawn(
+      [
+        ['a stroke in the pattern space', () => [form(`1 0 0 RG /Pattern CS ${line}`)], stroke(), WHITE],
+        ['a stroke in a space that is the name Pattern', () => [form(`1 0 0 RG /P CS ${line}`, { resources: '/ColorSpace << /P /Pattern >>' })], stroke(), WHITE],
+        ['a stroke in a pattern space with a base', () => [form(`1 0 0 RG /P CS ${line}`, { resources: '/ColorSpace << /P [/Pattern /DeviceRGB] >>' })], stroke(), WHITE],
+        // A colour that is not finite is not given.
+        ['a stroke colour past the largest float', () => [form(`${infinite} 0 0 RG ${line}`)], stroke()],
+        ['a fill colour past the largest float', () => [form(`${infinite} 0 0 rg ${text('5 5 Td (A) Tj')}`)], shown({ fontSize: 10, origin: [105, 105], font: 'Helvetica' })],
+      ],
+      freeText,
+      [150, 125],
+    )
+
+    // The text rendering mode: the fill colour is the text's only in a mode
+    // that fills. Text in a mode that paints nothing is still the first
+    // text, as PDFium adds a text object for it and renders nothing.
+    const moded = (mode) => () => [form(`0 0 1 rg ${mode} Tr ${text('5 5 Td (A) Tj')}`)]
+    const plain = { fontSize: 10, origin: [105, 105], font: 'Helvetica' }
+    const blue = { fontSize: 10, color: [0, 0, 1], origin: [105, 105], font: 'Helvetica' }
+    assert.deepEqual(
+      ['0', '1', '2', '3', '4', '5', '6', '7', '1.9', '8', '-1'].map((mode) => entriesOf(pdfOf([moded(mode)], freeText)).map(all)[0]),
+      [blue, plain, blue, plain, blue, plain, blue, plain, plain, blue, blue].map(shown),
+      'text rendering modes',
+    )
+    assert.ok(withPdf(pdfOf([moded('3')], freeText), (doc) => renderPixels(doc).bytes).equals(blank), 'PDFium rendered invisible text')
+    assert.ok(!withPdf(pdfOf([moded('0')], freeText), (doc) => renderPixels(doc).bytes).equals(blank), 'PDFium rendered no filled text')
+  }
+
+  // A BI with no image after it makes the walk, like PDFium, read ahead to
+  // the first keyword and come back. Content can make it read the same
+  // megabyte thousands of times: the bytes read ahead are counted, 4 MB a
+  // report, and the walk stops when they are spent.
+  {
+    const again = `${'BI /a '.repeat(5600)}[${'0 '.repeat(500000)}] x`
+    const one = pdfOf([() => [form(again)]], freeText)
+    let started = Date.now()
+    assert.deepEqual(entriesOf(one, 1000).map(all), [[undefined, undefined, undefined, undefined, undefined, true]], 'content read ahead over and over')
+    if (process.env.SMOKE_TIMINGS) console.log(`one appearance read ahead over and over: ${Date.now() - started} ms`)
+    // 60 appearances that each paint the one form that holds it.
+    const many = 60
+    const shared = onePagePdf('', { page: `/Annots [${Array.from({ length: many }, (_, i) => `${7 + i} 0 R`).join(' ')}]` }, [
+      form(again),
+      ...Array.from({ length: many }, (_, i) => freeText(7 + many + i)),
+      ...Array.from({ length: many }, () => form('/F Do', { resources: '/XObject << /F 6 0 R >>' })),
+    ])
+    started = Date.now()
+    const read = entriesOf(shared, 1500)
+    if (process.env.SMOKE_TIMINGS) console.log(`60 appearances read ahead over and over: ${Date.now() - started} ms`)
+    assert.ok(read.every((a) => a.truncated === true && !a.appearanceText), 'a form read ahead over and over from many appearances')
+  }
+
+  // The page's resources are those of the first level that has a
+  // /Resources of any kind, and none when that is no dictionary: PDFium
+  // then finds no form for the appearance to paint.
+  for (const [own, painted] of [
+    ['', true],
+    ['/Resources 9999 0 R', true],
+    ['/Resources 0', false],
+    ['/Resources null', false],
+    ['/Resources << >>', false],
+  ]) {
+    const pdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /Font << /F1 5 0 R >> /XObject << /Fm 8 0 R >> >> >>',
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Contents 4 0 R /Annots [6 0 R] ${own} >>`,
+      streamObject('', ''),
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+      freeText(7),
+      streamObject('/Type /XObject /Subtype /Form /BBox [0 0 100 50]', '/Fm Do'),
+      form(`q 1 0 0 rg 0 0 100 50 re f Q ${text('5 5 Td (A) Tj')}`, { resources: font }),
+    ])
+    assert.deepEqual(entriesOf(pdf).map(all), [painted ? [helvetica([105, 105]), undefined, undefined, undefined, true, undefined] : none], `a page with ${own || 'no /Resources'}`)
+    assert.deepEqual(withPdf(pdf, (doc) => pixelAt(doc, 150, 125).slice(0, 3)), painted ? RED : WHITE, `PDFium's rendering of a page with ${own || 'no /Resources'}`)
+  }
+
+  // A graphics state's keys are told by their first four bytes and applied
+  // in order: /Fontx sets the font, and after /Font it wins.
+  {
+    const withState = (content, state = '') => (n) => [form(content, { resources: `/Font << /F1 5 0 R /F2 ${n} 0 R >> /ExtGState << /G << ${state} >> >>` }), courier]
+    const bitmap = (make) => withPdf(pdfOf([make], freeText), (doc) => renderPixels(doc).bytes)
+    const small = shown({ fontSize: 10, color: [0], origin: [110, 130], font: 'Courier' })
+    const set = 'BT /F1 40 Tf /G gs 10 30 Td (HHHH) Tj ET'
+    assert.deepEqual(entriesOf(pdfOf([withState(set, '/Fontx [/F2 10]')], freeText)).map(all), [small], 'a font set by /Fontx')
+    assert.deepEqual(entriesOf(pdfOf([withState(set, '/Font [/F1 20] /Fontx [/F2 10]')], freeText)).map(all), [small], 'a font set by /Font and then /Fontx')
+    const direct = bitmap(withState('BT /F2 10 Tf 10 30 Td (HHHH) Tj ET'))
+    assert.ok(bitmap(withState(set, '/Fontx [/F2 10]')).equals(direct), 'PDFium rendered /Fontx otherwise')
+    assert.ok(bitmap(withState(set, '/Font [/F1 20] /Fontx [/F2 10]')).equals(direct), 'PDFium rendered /Font and /Fontx otherwise')
+    assert.ok(!bitmap(withState(set)).equals(direct), 'PDFium rendered the two fonts alike')
+  }
+
+  // The numbers ahead of the first string of a TJ array move the start the
+  // way the font writes. A Type 0 font writes down the page when its
+  // /Encoding name ends in V. One whose /Encoding is a stream says so in
+  // the stream, which is not read: no origin, and the entry is cut.
+  {
+    const descendant = '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Good /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>'
+    const written = (encoding, content) => (n) => [
+      form(`BT /F2 10 Tf 5 30 Td ${content} ET`, { resources: `/Font << /F2 ${n} 0 R >>` }),
+      `<< /Type /Font /Subtype /Type0 /BaseFont /Good /Encoding ${encoding(n)} /DescendantFonts [${descendant}] >>`,
+      streamObject('/Type /CMap /CMapName /Own /WMode 1', ''),
+    ]
+    const good = (origin) => ({ fontSize: 10, color: [0], ...(origin ? { origin } : {}), font: 'Good' })
+    for (const [label, make, expected] of [
+      ['a font that writes across', written(() => '/Identity-H', '[-1000 <0041>] TJ'), shown(good([115, 130]))],
+      ['a font that writes down', written(() => '/Identity-V', '[-1000 <0041>] TJ'), shown(good([105, 140]))],
+      ['a font whose writing is in a stream', written((n) => `${n + 1} 0 R`, '[-1000 <0041>] TJ'), [good(), undefined, undefined, undefined, undefined, true]],
+      ['a font whose writing is in a stream, with nothing to move', written((n) => `${n + 1} 0 R`, '[<0041>] TJ'), shown(good([105, 130]))],
+      ['a font whose writing is in a stream, placed again', written((n) => `${n + 1} 0 R`, '[-1000 ()] TJ 2 3 Td [<0041>] TJ'), shown(good([107, 133]))],
+    ]) {
+      assert.deepEqual(entriesOf(pdfOf([make], freeText)).map(all), [expected], label)
+    }
+    // A descendant that is a stream is a dictionary to PDFium, and its font file counts.
+    const embedded = (n) => [
+      form('BT /F2 10 Tf 5 30 Td (A) Tj ET', { resources: `/Font << /F2 ${n} 0 R >>` }),
+      `<< /Type /Font /Subtype /Type0 /BaseFont /Good /Encoding /Identity-H /DescendantFonts [${n + 1} 0 R] >>`,
+      streamObject(`/Type /Font /Subtype /CIDFontType2 /BaseFont /Good /FontDescriptor << /Type /FontDescriptor /FontName /Good /Flags 4 /FontFile2 ${n + 2} 0 R >>`, ''),
+      streamObject('', 'no font'),
+    ]
+    assert.deepEqual(entriesOf(pdfOf([embedded], freeText)).map(all), [shown({ fontSize: 10, color: [0], origin: [105, 130], font: 'Good', fontEmbedded: true })], 'a descendant that is a stream')
+  }
+
+  // Content the walk does not read into cuts the entry: the cell of a
+  // tiling pattern, the glyphs of a Type 3 font, the group of a soft mask.
+  {
+    const cell = (n) => `/Pattern << /P1 ${n} 0 R >>`
+    const tile = streamObject('/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << >>', '0 0 1 rg 0 0 5 5 re f')
+    const glyphs = '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /CharProcs << >> /Encoding << /Type /Encoding /Differences [] >> /FirstChar 65 /LastChar 65 /Widths [1] >>'
+    const group = (n) => `/ExtGState << /G << /SMask << /Type /Mask /S /Alpha /G ${n} 0 R >> >> >>`
+    const cut = [undefined, undefined, undefined, undefined, undefined, true]
+    const rows = [
+      ['a tiling pattern set', (n) => [form('/Pattern cs /P1 scn 0 0 10 10 re f', { resources: cell(n) }), tile], cut],
+      ['a tiling pattern set for strokes', (n) => [form('/Pattern CS /P1 SCN 0 0 10 10 re f', { resources: cell(n) }), tile], cut],
+      ['a tiling pattern the content does not set', (n) => [form('0 0 10 10 re f', { resources: cell(n) }), tile], none],
+      ['a Type 3 font set', (n) => [form('BT /T3 10 Tf (A) Tj ET', { resources: `/Font << /T3 ${n} 0 R >>` }), glyphs], null],
+      ['a soft mask', (n) => [form('/G gs 0 0 10 10 re f', { resources: group(n) }), form('')], cut],
+      ['a soft mask of none', () => [form('/G gs 0 0 10 10 re f', { resources: '/ExtGState << /G << /SMask /None >> >>' })], none],
+    ]
+    for (const [label, make, expected] of rows) {
+      const under = (annot) => entriesOf(pdfOf([make], annot)).map(all)[0]
+      if (expected) {
+        assert.deepEqual([under(square), under(freeText)], [expected, expected], label)
+      } else {
+        // The free text has the text, and both are cut.
+        assert.deepEqual([under(square), under(freeText)], [cut, [{ fontSize: 10, color: [0], origin: [100, 100] }, undefined, undefined, undefined, undefined, true]], label)
+      }
+    }
+  }
+
   // A free text whose forms fan out past the report's work gives no text
   // and no stroke, and is cut: 30 forms that each paint the next twice.
   {
@@ -6332,13 +6491,14 @@ function savedIds(doc, encrypted = false) {
     'the cap on stroke alpha values',
   )
 
-  // The graphics state read and the look for a form are charged to the
-  // report's work, 4 units for each dictionary looked for and each entry
-  // read. 8,000 appearances share one /ExtGState of 64 entries and each
-  // paints the same form, which paints another: 260 units for the 64
-  // entries, 28 for the other looks and 2,052 for the two streams read, so
-  // the work runs out at the 7,170th. Without the 260 it would last past
-  // the 8,000th. The appearances after that are cut and give nothing.
+  // The graphics state read and the looks for a form, a tiling pattern and
+  // a Type 3 font are charged to the report's work: 4 units for each
+  // dictionary looked for and each entry read, and one for each key of a
+  // graphics state. 8,000 appearances share one /ExtGState of 64 entries
+  // and each paints the same form, which paints another: 324 units for the
+  // 64 entries, 64 for the other looks and 2,052 for the two streams read,
+  // so the work runs out at the 6,876th. Without the 324 it would last to
+  // the 7,929th. The appearances after that are cut and give nothing.
   const count = 8000
   const shared = onePagePdf('', { page: `/Annots [${Array.from({ length: count }, (_, i) => `${9 + i} 0 R`).join(' ')}]` }, [
     `<< ${numbered(64, () => '/ca 0.5')} >>`,
@@ -6350,7 +6510,7 @@ function savedIds(doc, encrypted = false) {
   const charged = entriesOf(shared)
   assert.equal(charged.length, count)
   const firstCut = charged.findIndex((a) => a.truncated)
-  assert.equal(firstCut, 7169, "the first appearance cut")
+  assert.equal(firstCut, 6875, "the first appearance cut")
   assert.ok(charged.slice(0, firstCut).every((a) => a.appearanceAlpha.fill[0] === 0.5 && a.appearanceForms && !a.truncated))
   assert.ok(charged.slice(firstCut + 1).every((a) => !a.appearanceAlpha && !a.appearanceForms && a.truncated), 'an appearance read after the work ran out')
 }
