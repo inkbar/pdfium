@@ -5952,6 +5952,38 @@ function savedIds(doc, encrypted = false) {
 }
 
 {
+  // Language escapes outside UTF-16BE: in UTF-16LE and in UTF-8 with a byte
+  // order mark PDFium takes them out of the text, and "textEscapes" says they
+  // were there. In PDFDocEncoding it keeps the bytes, where 0x1B is the dot
+  // above (U+02D9), and "textEscapes" still names the string. An escape
+  // byte inside a UTF-16 code unit (U+1B00) is none.
+  const note = (contents) => `<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Contents ${contents} >>`
+  const pdf = onePagePdf('', { page: '/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R]' }, [
+    note('<FFFE1B0065006E001B0048006900>'),
+    note('<EFBBBF1B656E1B4869>'),
+    note('<1B656E1B4869>'),
+    note('<FEFF1B000048>'),
+    note('<FFFE001B4800>'),
+  ])
+  withPdf(pdf, (doc) => {
+    const before = [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+    assert.deepEqual(
+      takeJson(m._INK_Annots_Page(doc, 0)).annots.map((a) => [a.textEscapes, a.contents, a.truncated]),
+      [
+        [['Contents'], 'Hi', undefined],
+        [['Contents'], 'Hi', undefined],
+        [['Contents'], '˙en˙Hi', undefined],
+        [undefined, 'ᬀH', undefined],
+        [undefined, 'ᬀH', undefined],
+      ],
+      'language escapes in other encodings',
+    )
+    assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), 'the annotation report changed what a save writes')
+    assert.ok(sameSave(saveWith(doc, 1), before[1]), 'the annotation report changed what an incremental save writes')
+  })
+}
+
+{
   // Form actions, locks and signatures: a /Next chain that loops, one 1,001
   // deep, a submit whose file specification has no name, a submit by string
   // and one by /UF in a chain, a GoTo to a page and one to a name the file
