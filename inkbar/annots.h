@@ -228,9 +228,11 @@ extern "C" {
 // /Subj, /RC and /DS (in that order) whose bytes hold a language escape (ISO
 // 32000-2 7.9.2.2): in UTF-16 with a byte order mark the code unit U+001B,
 // in UTF-8 with one or in PDFDocEncoding the byte 0x1B. The code itself is
-// not read. The report's Text has the escapes taken out (PDFium's
-// decoding), so this is how a caller knows that writing the text back would
-// drop them. Absent when no such string holds one.
+// not read. The report's Text has the escapes taken out of UTF-16 and
+// UTF-8 text (PDFium's decoding), so this is how a caller knows that
+// writing the text back would drop them. PDFium leaves PDFDocEncoding text
+// as it is, where the byte 0x1B reads as U+02D9, and the key still names
+// the string. Absent when no such string holds one.
 // "keys" is given for every entry: the names of the dictionary's own keys
 // (not those of /AP or any dictionary inside it), written as other names
 // are, in byte order (PDFium's parser keeps a dictionary sorted by key, a key
