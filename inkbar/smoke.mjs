@@ -5693,6 +5693,265 @@ function savedIds(doc, encrypted = false) {
 }
 
 {
+  // What an appearance draws, in files built here. |cases| are appearances,
+  // each made from the number of the first object it may add after it; one
+  // annotation is written for each, and the report's entries come back in
+  // that order. The report writes nothing.
+  const font = '/Font << /F1 5 0 R >>'
+  const form = (content, { bbox = '/BBox [0 0 100 50]', resources = font, extra = '' } = {}) =>
+    streamObject(`/Type /XObject /Subtype /Form ${bbox} /Resources << ${resources} >> ${extra}`, content)
+  const freeText = (ap) => `<< /Type /Annot /Subtype /FreeText /Rect [100 100 200 150] /AP << /N ${ap} 0 R >> >>`
+  const square = (ap) => `<< /Type /Annot /Subtype /Square /Rect [0 0 50 50] /AP << /N ${ap} 0 R >> >>`
+  const pdfOf = (cases, annot) => {
+    const extras = []
+    const firstExtra = 6 + 2 * cases.length
+    const appearances = cases.map((make) => {
+      const [appearance, ...more] = make(firstExtra + extras.length)
+      extras.push(...more)
+      return appearance
+    })
+    return onePagePdf('', { page: `/Annots [${cases.map((_, i) => `${6 + i} 0 R`).join(' ')}]` }, [
+      ...cases.map((make, i) => (make.annot ?? annot)(6 + cases.length + i)),
+      ...appearances,
+      ...extras,
+    ])
+  }
+  const entriesOf = (pdf, limit = 5000) =>
+    withPdf(pdf, (doc) => {
+      const before = [saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      const started = Date.now()
+      const { annots, truncated } = takeJson(m._INK_Annots_Page(doc, 0))
+      assert.ok(Date.now() - started < limit, `the report took ${Date.now() - started} ms`)
+      assert.equal(truncated, false)
+      assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), 'the annotation report changed what a save writes')
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), 'the annotation report changed what an incremental save writes')
+      return annots
+    })
+  const text = (content) => `BT /F1 10 Tf ${content} ET`
+  const backwards = () => [form(text('5 5 Td (A) Tj'))]
+  backwards.annot = (ap) => `<< /Type /Annot /Subtype /FreeText /Rect [200 150 100 100] /AP << /N ${ap} 0 R >> >>`
+  const threeNumbers = () => [form(text('5 5 Td (A) Tj'))]
+  threeNumbers.annot = (ap) => `<< /Type /Annot /Subtype /FreeText /Rect [100 100 200] /AP << /N ${ap} 0 R >> >>`
+  const helvetica = (origin) => ({ fontSize: 10, color: [0], ...(origin ? { origin } : {}), font: 'Helvetica' })
+
+  // Where the first text starts and the font it is shown in. The /Rect is
+  // the /BBox moved by 100 each way.
+  const placed = [
+    // " moves to the next line, by the leading TL set.
+    [() => [form(text('12 TL 5 40 Td 1 2 (A) "'))], helvetica([105, 128])],
+    // The numbers of a TJ array ahead of its first string move the start: 1,000 units at size 10, halved by Tz.
+    [() => [form(text('50 Tz 5 5 Td [-1000 (A)] TJ'))], helvetica([110, 105])],
+    // A TJ array of numbers alone moves the text after it.
+    [() => [form(text('5 5 Td [-500] TJ (A) Tj'))], helvetica([110, 105])],
+    // Ts raises the text.
+    [() => [form(text('3 Ts 5 5 Td (A) Tj'))], helvetica([105, 108])],
+    // Empty strings show nothing, in Tj and in TJ, and Q puts the text position back.
+    [() => [form(text('5 5 Td q 20 20 Td () Tj [() 7 ()] TJ Q (A) Tj'))], helvetica([105, 105])],
+    // A /Rect written from its top right corner is the same box.
+    [backwards, helvetica([105, 105])],
+    // No origin without a box to fit: a /BBox with no width, no /BBox, a /Rect of three numbers.
+    [() => [form(text('5 5 Td (A) Tj'), { bbox: '/BBox [0 0 0 50]' })], helvetica()],
+    [() => [form(text('5 5 Td (A) Tj'), { bbox: '' })], helvetica()],
+    [threeNumbers, helvetica()],
+    // A font the resources lack, and a Type 3 font, which has no /BaseFont.
+    [() => [form('BT /Nope 10 Tf 5 5 Td (A) Tj ET')], { fontSize: 10, color: [0], origin: [105, 105] }],
+    [
+      (n) => [
+        form('BT /T3 10 Tf 5 5 Td (A) Tj ET', { resources: `/Font << /T3 ${n} 0 R >>` }),
+        '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /CharProcs << >> /Encoding << /Type /Encoding /Differences [] >> /FirstChar 65 /LastChar 65 /Widths [1] >>',
+      ],
+      { fontSize: 10, color: [0], origin: [105, 105] },
+    ],
+    // A font file entry that is no stream is no font file.
+    [
+      (n) => [
+        form('BT /F2 10 Tf 5 5 Td (A) Tj ET', { resources: `/Font << /F2 ${n} 0 R >>` }),
+        '<< /Type /Font /Subtype /TrueType /BaseFont /Odd /FontDescriptor << /Type /FontDescriptor /FontName /Odd /Flags 32 /FontFile2 5 >> >>',
+      ],
+      { fontSize: 10, color: [0], origin: [105, 105], font: 'Odd' },
+    ],
+    // A form shows text in the font its caller set, found in the caller's resources though the form has its own /F1.
+    [
+      (n) => [
+        form('/F1 10 Tf /Fm Do', { resources: `${font} /XObject << /Fm ${n} 0 R >>` }),
+        form('BT 5 5 Td (A) Tj ET', { resources: `/Font << /F1 ${n + 1} 0 R >>` }),
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>',
+      ],
+      helvetica([105, 105]),
+    ],
+  ]
+  assert.deepEqual(
+    entriesOf(pdfOf(placed.map(([make]) => make), freeText)).map((a) => [a.appearanceText, a.truncated]),
+    placed.map(([, expected]) => [expected, undefined]),
+    'where appearances place their text',
+  )
+
+  // The colour of the first path stroked, and whether a later one differs.
+  const stroked = [
+    // No path to stroke: none at all, and a start with no segment.
+    [() => [form('0 0 1 RG S 1 0 0 RG 10 10 m S')], undefined],
+    // Filled, clipped and ended paths are not stroked.
+    [() => [form('1 0 0 RG 0 0 10 10 re f 0 0 10 10 re W n S')], undefined],
+    // Black when no colour was set.
+    [() => [form('0 0 10 10 re S')], { color: [0] }],
+    [() => [form('0 1 0 0 K 0 0 m 10 0 l 10 10 l b*')], { color: [0, 1, 0, 0] }],
+    // A space's initial colour, read at the stroke and not after it.
+    [() => [form('/DeviceRGB CS 0 0 10 10 re B 0.2 0.4 0.6 SC')], { color: [0, 0, 0] }],
+    [() => [form('/DeviceRGB CS 0.2 0.4 0.6 SCN 0 0 10 10 re s')], { color: [0.2, 0.4, 0.6] }],
+    // A pattern gives no colour; after a plain colour it makes the stroke mixed.
+    [() => [form('/Pattern CS /P0 SCN 0 0 10 10 re S')], undefined],
+    [() => [form('1 0 0 RG 0 0 10 10 re S /Pattern CS /P0 SCN 0 0 10 10 re S')], { color: [1, 0, 0], mixed: true }],
+    // The same colour twice is one colour; grey and RGB black are two.
+    [() => [form('1 0 0 RG 0 0 10 10 re S 0 0 5 5 re s 1 0 0 RG 0 0 5 5 re B')], { color: [1, 0, 0] }],
+    [() => [form('0 G 0 0 10 10 re S 0 0 0 RG 0 0 5 5 re S')], { color: [0], mixed: true }],
+    // Q puts the stroke colour back.
+    [() => [form('q 1 0 0 RG Q 0 0 10 10 re S')], { color: [0] }],
+    // A form strokes in the colour its caller set, and its own change ends with it.
+    [
+      (n) => [
+        form('0 0 1 RG /Fm Do 0 0 10 10 re S', { resources: `/XObject << /Fm ${n} 0 R >>` }),
+        form('0 0 10 10 re S 0 1 0 RG', { resources: '' }),
+      ],
+      { color: [0, 0, 1] },
+    ],
+  ]
+  assert.deepEqual(
+    entriesOf(pdfOf(stroked.map(([make]) => make), freeText)).map((a) => [a.appearanceStroke, a.truncated]),
+    stroked.map(([, expected]) => [expected, undefined]),
+    'the colours appearances stroke in',
+  )
+
+  // Graphics states: values that are dropped, the caps, and forms.
+  const states = (entries) => `/ExtGState << ${entries} >>`
+  const paint = (content = '0 0 50 50 re f') => content
+  // The largest float is 3.4028235e38: a longer real reads as infinity. A
+  // PDF number has no exponent and no NaN, so infinity is all a file can
+  // write.
+  const infinite = `4${'0'.repeat(38)}.0`
+  const seventeen = Array.from({ length: 17 }, (_, i) => i)
+  const numbered = (count, value) => Array.from({ length: count }, (_, i) => `/G${i} << ${value(i)} >>`).join(' ')
+  const graphics = [
+    // An infinite /ca and /CA are dropped, a finite neighbour kept.
+    [() => [form(paint(), { resources: states(`/A << /ca ${infinite} /CA -${infinite} >> /B << /ca 0.5 >>`) })], [{ fill: [0.5], stroke: [] }, undefined, undefined, undefined]],
+    [() => [form(paint(), { resources: states(`/A << /ca ${infinite} >>`) })], [undefined, undefined, undefined, undefined]],
+    // An empty /BM name, an empty /BM array and an array that starts with an empty name name no blend.
+    [() => [form(paint(), { resources: states('/A << /BM / >> /B << /BM [] >> /C << /BM [/ /Multiply] >>') })], [undefined, undefined, undefined, undefined]],
+    [() => [form(paint(), { resources: states('/A << /BM / /ca 0.5 >> /B << /BM /Screen >>') })], [{ fill: [0.5], stroke: [] }, ['Screen'], undefined, undefined]],
+    // 17 distinct values: 16 are kept and the entry is cut. Entries are read in the byte order of their names,
+    // so /G9 comes last and its values are the ones left out. 17 entries of one value are not cut.
+    [
+      () => [form(paint(), { resources: states(numbered(17, (i) => `/ca 0.${10 + i} /BM /B${10 + i}`)) })],
+      [{ fill: seventeen.filter((i) => i !== 9).map((i) => (10 + i) / 100), stroke: [] }, seventeen.filter((i) => i !== 9).map((i) => `B${10 + i}`), undefined, true],
+    ],
+    [() => [form(paint(), { resources: states(numbered(17, () => '/CA 0.5')) })], [{ fill: [], stroke: [0.5] }, undefined, undefined, undefined]],
+    // The seventeenth value sits in a form the appearance paints.
+    [
+      (n) => [
+        form('/Fm Do', { resources: `${states(numbered(16, (i) => `/ca 0.${10 + i}`))} /XObject << /Fm ${n} 0 R >>` }),
+        form(paint(), { resources: states('/A << /ca 0.5 >>') }),
+      ],
+      [{ fill: Array.from({ length: 16 }, (_, i) => (10 + i) / 100), stroke: [] }, undefined, true, true],
+    ],
+    // 64 entries are read for an appearance, its forms included: the form's entry is the 65th.
+    [
+      (n) => [
+        form('/Fm Do', { resources: `${states(numbered(64, () => '/ca 0.5'))} /XObject << /Fm ${n} 0 R >>` }),
+        form(paint(), { resources: states('/A << /ca 0.25 >>') }),
+      ],
+      [{ fill: [0.5], stroke: [] }, undefined, true, true],
+    ],
+    // A form painted twice, and from another form too, is read once: 40 entries and 20.
+    [
+      (n) => [
+        form('/Fa Do /Fa Do /Fb Do', { resources: `${states(numbered(40, () => '/ca 0.5'))} /XObject << /Fa ${n} 0 R /Fb ${n + 1} 0 R >>` }),
+        form(paint(), { resources: states(numbered(20, () => '/ca 0.25')) }),
+        form('/Fa Do', { resources: `/XObject << /Fa ${n} 0 R >>` }),
+      ],
+      [{ fill: [0.25, 0.5], stroke: [] }, undefined, true, undefined],
+    ],
+    // A form that paints itself is read once.
+    [
+      (n) => [form('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), form('/Fm Do', { resources: `${states('/A << /BM /Darken >>')} /XObject << /Fm ${n} 0 R >>` })],
+      [undefined, ['Darken'], true, undefined],
+    ],
+    // A form the resources name and the content does not paint is not read.
+    [
+      (n) => [form('/Fm gs', { resources: `/XObject << /Fm ${n} 0 R >>` }), form(paint(), { resources: states('/A << /ca 0.5 >>') })],
+      [undefined, undefined, undefined, undefined],
+    ],
+    // A form that may paint another and cannot be read (a filter the walk does not decode) cuts the entry.
+    [
+      (n) => [
+        form('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }),
+        `<< /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << ${states('/A << /ca 0.5 >>')} /XObject << /Fm ${n} 0 R >> >> /Filter /ASCIIHexDecode /Length 13 >>\nstream\n2f466d20446f>\nendstream`,
+      ],
+      [{ fill: [0.5], stroke: [] }, undefined, true, true],
+    ],
+    // 40 forms that each paint the next twice are each read once: the innermost's state is found.
+    [
+      (n) => [
+        form('/X Do /X Do', { resources: `/XObject << /X ${n} 0 R >>` }),
+        ...Array.from({ length: 39 }, (_, i) => form('/X Do /X Do', { resources: `/XObject << /X ${n + i + 1} 0 R >>` })),
+        form(paint(), { resources: states('/A << /BM /Overlay >>') }),
+      ],
+      [undefined, ['Overlay'], true, undefined],
+    ],
+    // Forms nested past 64 deep are not read, and the entry is cut.
+    [
+      (n) => [
+        form('/X Do', { resources: `/XObject << /X ${n} 0 R >>` }),
+        ...Array.from({ length: 69 }, (_, i) => form('/X Do', { resources: `/XObject << /X ${n + i + 1} 0 R >>` })),
+        form(paint(), { resources: states('/A << /BM /Overlay >>') }),
+      ],
+      [undefined, undefined, true, true],
+    ],
+  ]
+  assert.deepEqual(
+    entriesOf(pdfOf(graphics.map(([make]) => make), square)).map((a) => [a.appearanceAlpha, a.appearanceBlend, a.appearanceForms, a.truncated]),
+    graphics.map(([, expected]) => expected),
+    'graphics states and the forms that hold them',
+  )
+  // A free text reads its forms with its style: the same facts, and the text.
+  const both = entriesOf(
+    pdfOf(
+      [
+        (n) => [
+          form(`/Fm Do ${text('5 5 Td (A) Tj')}`, { resources: `${font} /XObject << /Fm ${n} 0 R >>` }),
+          form('/Fm Do', { resources: `${states('/A << /ca 0.5 /BM / >>')} /XObject << /Fm ${n} 0 R >>` }),
+        ],
+      ],
+      freeText,
+    ),
+  )
+  assert.deepEqual(
+    both.map((a) => [a.appearanceText, a.appearanceStroke, a.appearanceAlpha, a.appearanceBlend, a.appearanceForms, a.truncated]),
+    [[helvetica([105, 105]), undefined, { fill: [0.5], stroke: [] }, undefined, true, undefined]],
+  )
+
+  // The graphics state read and the look for a form are charged to the
+  // report's work, 4 units for each dictionary looked for and each entry
+  // read. 8,000 appearances share one /ExtGState of 64 entries and each
+  // paints the same form, which paints another: 260 units for the 64
+  // entries, 28 for the other looks and 2,052 for the two streams read, so
+  // the work runs out at the 7,170th. Without the 260 it would last past
+  // the 8,000th. The appearances after that are cut and give nothing.
+  const count = 8000
+  const shared = onePagePdf('', { page: `/Annots [${Array.from({ length: count }, (_, i) => `${9 + i} 0 R`).join(' ')}]` }, [
+    `<< ${numbered(64, () => '/ca 0.5')} >>`,
+    form('/Fb Do', { resources: '/XObject << /Fb 8 0 R >>' }),
+    form(paint(), { resources: '' }),
+    ...Array.from({ length: count }, (_, i) => square(9 + count + i)),
+    ...Array.from({ length: count }, () => streamObject('/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << /ExtGState 6 0 R /XObject << /Fa 7 0 R >> >>', '/Fa Do', true)),
+  ])
+  const charged = entriesOf(shared)
+  assert.equal(charged.length, count)
+  const firstCut = charged.findIndex((a) => a.truncated)
+  assert.equal(firstCut, 7169, "the first appearance cut")
+  assert.ok(charged.slice(0, firstCut).every((a) => a.appearanceAlpha.fill[0] === 0.5 && a.appearanceForms && !a.truncated))
+  assert.ok(charged.slice(firstCut + 1).every((a) => !a.appearanceAlpha && !a.appearanceForms && a.truncated), 'an appearance read after the work ran out')
+}
+
+{
   // Form actions, locks and signatures: a /Next chain that loops, one 1,001
   // deep, a submit whose file specification has no name, a submit by string
   // and one by /UF in a chain, a GoTo to a page and one to a name the file
