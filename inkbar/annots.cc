@@ -241,6 +241,83 @@ class StyleReader {
     return style;
   }
 
+  // Whether |stream|'s own content paints a form XObject with Do, the form
+  // not entered: its operators read with the same tokenizer, caps and work
+  // as a style walk. When its XObject resources (its own, else the page's,
+  // as it is drawn) hold no form among at most kMaxGraphicsStates entries,
+  // the content is not read. nullopt when it had to be read and could not
+  // be within those limits.
+  std::optional<bool> PaintsForm(const CPDF_Stream* stream) {
+    RetainPtr<const CPDF_Dictionary> own =
+        stream->GetDict()->GetDictFor("Resources");
+    const CPDF_Dictionary* resources = CPDF_Form::ChooseResourcesDict(
+        own.Get(), nullptr, page_resources_);
+    RetainPtr<const CPDF_Dictionary> xobjects =
+        CPDF_Form::ChooseResourcesOfType(resources, page_resources_, "XObject");
+    const auto is_form = [](RetainPtr<const CPDF_Object> object) {
+      const CPDF_Stream* form = object ? object->AsStream() : nullptr;
+      return form && form->GetDict()->GetNameFor("Subtype") == "Form";
+    };
+    if (!xobjects) {
+      return false;
+    }
+    {
+      size_t read = 0;
+      bool any = false;
+      CPDF_DictionaryLocker locker(xobjects);
+      for (const auto& item : locker) {
+        if (read++ == kMaxGraphicsStates || is_form(xobjects->GetDirectObjectFor(
+                                                 item.first.AsStringView()))) {
+          any = true;
+          break;
+        }
+      }
+      if (!any) {
+        return false;
+      }
+    }
+    const size_t stored = stream->GetRawSize();
+    if (stored > kMaxAppearanceStoredBytes || !Work(kFormWork) ||
+        !Work(stored / 64)) {
+      return std::nullopt;
+    }
+    std::optional<DataVector<uint8_t>> decoded = inkbar::report::DecodeWhole(
+        stream, std::min(kMaxAppearanceBytes, *decode_));
+    if (!decoded.has_value()) {
+      return std::nullopt;
+    }
+    *decode_ -= decoded->size();
+    const pdfium::span<const uint8_t> data = decoded.value();
+    CPDF_StreamParser parser(data);
+    ByteString name;
+    bool has_name = false;
+    while (true) {
+      const CPDF_StreamParser::ElementType type = parser.ParseNextElement();
+      if (type == CPDF_StreamParser::ElementType::kEndOfData) {
+        return false;
+      }
+      if (!Work(1)) {
+        return std::nullopt;
+      }
+      if (type != CPDF_StreamParser::ElementType::kKeyword) {
+        has_name = type == CPDF_StreamParser::ElementType::kName;
+        if (has_name) {
+          name = PDF_NameDecode(parser.GetWord().Substr(1));
+        }
+        continue;
+      }
+      const ByteStringView op = parser.GetWord();
+      if (op == "Do" && has_name &&
+          is_form(xobjects->GetDirectObjectFor(name.AsStringView()))) {
+        return true;
+      }
+      if (op == "BI" && !SkipInlineImage(&parser, data)) {
+        return std::nullopt;
+      }
+      has_name = false;
+    }
+  }
+
  private:
   // Takes |units| of work; false, and the walk stopped, once it is spent.
   // A walk stopped for another reason takes nothing and leaves what the
@@ -837,6 +914,42 @@ void AppendGraphicsStates(std::string* out,
   }
 }
 
+// ,"appearanceForms":true when the stream "appearanceAlpha" and
+// "appearanceBlend" are read from paints a form XObject with Do, so those
+// facts may not cover every graphics state the appearance uses. Read by
+// StyleReader::PaintsForm with the report's style work; a stream it could
+// not read within its limits sets |*cut|.
+void AppendAppearanceForms(std::string* out,
+                           Context* context,
+                           const CPDF_Dictionary* annot,
+                           Budget* budget,
+                           bool* cut) {
+  RetainPtr<const CPDF_Object> ap_object = EntryFor(annot, "AP");
+  const CPDF_Dictionary* ap = ap_object ? ap_object->AsDictionary() : nullptr;
+  RetainPtr<const CPDF_Object> normal = EntryFor(ap, "N");
+  const CPDF_Stream* stream = normal ? normal->AsStream() : nullptr;
+  if (!stream) {
+    return;
+  }
+  const std::optional<bool> paints =
+      StyleReader(context->page_resources.Get(), &context->style_work,
+                  &context->style_decode)
+          .PaintsForm(stream);
+  if (!paints.has_value()) {
+    *cut = true;
+    return;
+  }
+  if (!paints.value()) {
+    return;
+  }
+  if (!budget->Take(kItemCost)) {
+    *cut = true;
+    return;
+  }
+  AppendNextKey(out, "appearanceForms");
+  out->append("true");
+}
+
 // Whether a text string's bytes hold a language escape (ISO 32000-2
 // 7.9.2.2), which PDFium's decoding takes out: in UTF-16 with a byte order
 // mark, a code unit U+001B; in UTF-8 with one, or in PDFDocEncoding, a byte
@@ -1007,6 +1120,7 @@ void AppendAnnot(std::string* out,
   AppendDefaultAppearanceFont(out, context->doc, annot, budget, &cut);
   AppendAppearanceText(out, context, annot, budget, &cut);
   AppendGraphicsStates(out, annot, budget, &cut);
+  AppendAppearanceForms(out, context, annot, budget, &cut);
   AppendTextFor(out, annot, "DS", "defaultStyle", budget, &cut);
   AppendTextEscapes(out, annot, budget, &cut);
   AppendRichText(out, context, annot, budget, &cut);

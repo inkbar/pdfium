@@ -62,7 +62,8 @@ extern "C" {
 //     "defaultAppearanceFont": "Helvetica",
 //     "appearanceText": { "fontSize": 12, "color": [0.5] },
 //     "appearanceAlpha": { "fill": [0.5], "stroke": [1] },
-//     "appearanceBlend": ["Multiply"], "defaultStyle": Text,
+//     "appearanceBlend": ["Multiply"], "appearanceForms": true,
+//     "defaultStyle": Text,
 //     "textEscapes": ["Contents", "T"],
 //     "richText": Text, "keys": ["Contents", "F", "Rect", "Subtype"],
 //     "truncated": true } ],
@@ -154,6 +155,18 @@ extern "C" {
 // first entry when that is a name), in byte order. Each is absent when no
 // entry sets it. At most 64 /ExtGState entries are read and 16 values kept
 // in each list; past either the entry has "truncated": true.
+// "appearanceForms" is true when that same stream's own content paints a
+// form XObject with Do (a stream with /Subtype /Form, looked up in the
+// stream's /Resources /XObject, else the page's, as it is drawn; an image
+// does not count). It is there because "appearanceAlpha" and
+// "appearanceBlend" cover only the stream itself: a highlight that sets
+// /BM /Multiply inside a form it paints reports no Multiply, and this key
+// tells a caller that the facts may be incomplete. The form is not entered.
+// When none of the first 64 XObject entries is a form, the content is not
+// read. Otherwise it is read with the tokenizer, caps and work of the
+// "appearanceText" walk; a stream that cannot be read within them gives the
+// entry "truncated": true, as the key cannot then be given. Absent when the
+// stream paints no form.
 // "defaultStyle" is /DS, the default style string, as Text when it is a text
 // string; another type leaves it out and "keys" still lists DS.
 // "textEscapes" names the annotation's own text strings among /Contents, /T,

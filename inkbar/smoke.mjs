@@ -6172,6 +6172,57 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       withPdf(file, (doc) => checkBlended(doc, text, `${label}, ${kind} save reopened`))
     }
   }
+  // Page 6: appearanceForms. A highlight whose appearance paints a form that
+  // sets /BM /Multiply inside it; a square that sets Multiply itself and then
+  // paints that form; one that paints an image only; one with no XObject;
+  // one that names a form but paints only an image and an inline image.
+  // Then the shape of Inkbar's own translucent group (q, the opacity state,
+  // the group form painted with Do, Q), with and without a blend.
+  const formFacts = (doc) => annotsOf(doc, 6).map((a) => [a.subtype, a.appearanceForms, a.appearanceBlend, a.appearanceAlpha, a.truncated])
+  for (const [label, bytes, isEncrypted] of [
+    ['plain', plain, false],
+    ['AES-256', encrypted, true],
+  ]) {
+    withPdf(bytes, (doc) => {
+      const before = [isEncrypted ? null : saveWith(doc, NO_INCREMENTAL), saveWith(doc, 1)]
+      assert.deepEqual(
+        formFacts(doc),
+        [
+          ['Highlight', true, undefined, undefined, undefined],
+          ['Square', true, ['Multiply'], undefined, undefined],
+          ['Square', undefined, undefined, undefined, undefined],
+          ['Square', undefined, undefined, undefined, undefined],
+          ['Square', undefined, undefined, undefined, undefined],
+        ],
+        `${label}: appearances that paint forms`,
+      )
+      if (!isEncrypted) assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before[0]), `${label}: the report changed what a save writes`)
+      assert.ok(sameSave(saveWith(doc, 1), before[1]), `${label}: the report changed what an incremental save writes`)
+
+      const paintGroup = (index, content, blend) => {
+        const outer = newAppearance(doc, [190 + 60 * (index - 3), 10, 240 + 60 * (index - 3), 60], content, false)
+        const inner = newAppearance(doc, [190 + 60 * (index - 3), 10, 240 + 60 * (index - 3), 60], `${yellow} 190 10 50 50 re f`, true)
+        assert.equal(addOpacity(outer, 'A', 0.5, 0.5), 1)
+        if (blend) assert.equal(addBlend(outer, 'M', 1), 1)
+        withStrings(['Fm0'], (name) => assert.equal(m._INK_Appearance_AddForm(outer, name, inner), 1))
+        const page = m._FPDF_LoadPage(doc, 6)
+        const annot = handleFor(page, annotsOf(doc, 6)[index].objectNumber)
+        assert.equal(m._INK_Annot_SetAppearance(annot, outer), 1)
+        m._FPDFPage_CloseAnnot(annot)
+        m._FPDF_ClosePage(page)
+      }
+      paintGroup(3, 'q /A gs /Fm0 Do Q', false)
+      paintGroup(4, 'q /M gs /A gs /Fm0 Do Q', true)
+      assert.deepEqual(
+        formFacts(doc).slice(3),
+        [
+          ['Square', true, undefined, { fill: [0.5], stroke: [0.5] }, undefined],
+          ['Square', true, ['Multiply'], { fill: [0.5], stroke: [0.5] }, undefined],
+        ],
+        `${label}: Inkbar's own translucent group`,
+      )
+    })
+  }
   // The encrypted twin reports the same, object numbers aside.
   const unnumbered = (pages) => pages.map((entries) => entries.map((a) => without(a, 'objectNumber', 'generation', 'popupRef', 'parent')))
   assert.deepEqual(unnumbered(reports[1]), unnumbered(reports[0]))
