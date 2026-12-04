@@ -213,6 +213,9 @@ struct StrokeFacts {
   bool seen = false;
   std::vector<float> color;
   bool mixed = false;
+  // The first stroked path is one closed rectangle with its sides along
+  // the axes.
+  bool rect = false;
 };
 
 // The graphics states of an appearance and of the forms it paints: the
@@ -435,7 +438,9 @@ bool HasWhitePoint(const CPDF_Array* space) {
 // The path under construction as PDFium's content parser holds it, kept
 // only as far as it decides whether a painting operator adds a path object:
 // whether it has no point, one or more, and what the last point is. It
-// belongs to one content stream, not to the state q saves.
+// belongs to one content stream, not to the state q saves. It also keeps
+// the first five points and whether any came from a curve, to tell a path
+// that is one closed rectangle.
 class PathModel {
  public:
   void MoveTo(const CFX_PointF& point) {
@@ -445,6 +450,10 @@ class PathModel {
     current_ = point;
     start_ = point;
     if (points_ > 0 && back_is_move_ && !back_closed_) {
+      // PDFium moves the point it has.
+      if (count_ >= 1 && count_ <= first_.size()) {
+        first_[count_ - 1] = point;
+      }
       return;
     }
     Push(/*is_move=*/true, /*closed=*/false);
@@ -491,6 +500,44 @@ class PathModel {
 
   void Clip() { clip_ = true; }
 
+  // The points last added are a curve's.
+  void Curve() { curved_ = true; }
+
+  // Whether the path is one closed subpath of four straight sides and
+  // nothing else (re, or a move and three or four lines closed), and
+  // through |ctm| a rectangle with its sides along the axes, within a
+  // thousandth of its larger side, and some width and height.
+  bool IsRect(const CFX_Matrix& ctm) const {
+    if (count_ != 5 || moves_ != 1 || curved_ || !back_closed_ ||
+        first_[4] != first_[0]) {
+      return false;
+    }
+    std::array<CFX_PointF, 4> corners;
+    for (size_t i = 0; i < 4; ++i) {
+      corners[i] = ctm.Transform(first_[i]);
+      if (!std::isfinite(corners[i].x) || !std::isfinite(corners[i].y)) {
+        return false;
+      }
+    }
+    const float width = std::max(std::fabs(corners[2].x - corners[0].x),
+                                 std::fabs(corners[2].y - corners[0].y));
+    const float slack = width * 0.001f;
+    const auto same = [slack](float a, float b) {
+      return std::fabs(a - b) <= slack;
+    };
+    // The first side lies along x and the second along y, or the other way.
+    const bool flat = same(corners[0].y, corners[1].y) &&
+                      same(corners[1].x, corners[2].x) &&
+                      same(corners[2].y, corners[3].y) &&
+                      same(corners[3].x, corners[0].x);
+    const bool upright = same(corners[0].x, corners[1].x) &&
+                         same(corners[1].y, corners[2].y) &&
+                         same(corners[2].x, corners[3].x) &&
+                         same(corners[3].y, corners[0].y);
+    return (flat || upright) && corners[0].x != corners[2].x &&
+           corners[0].y != corners[2].y;
+  }
+
   // A painting operator, n included: whether PDFium adds a path object for
   // it, which it strokes when the operator strokes. One point makes an
   // object only when it is a closed move under a round cap and no clip is
@@ -500,6 +547,9 @@ class PathModel {
     clip_ = false;
     const int points = points_;
     points_ = 0;
+    count_ = 0;
+    moves_ = 0;
+    curved_ = false;
     if (points == 0) {
       return false;
     }
@@ -514,6 +564,13 @@ class PathModel {
     points_ = std::min(points_ + 1, 2);
     back_is_move_ = is_move;
     back_closed_ = closed;
+    if (count_ < first_.size()) {
+      first_[count_] = current_;
+    }
+    count_ = std::min(count_ + 1, first_.size() + 1);
+    if (is_move) {
+      moves_ = std::min(moves_ + 1, 2);
+    }
   }
 
   // 0, 1, or 2 for two or more.
@@ -523,6 +580,12 @@ class PathModel {
   bool clip_ = false;
   CFX_PointF start_;
   CFX_PointF current_;
+  // The first five points, how many points there are (six for more), how
+  // many of them are moves (two for more), and whether a curve added any.
+  std::array<CFX_PointF, 5> first_;
+  size_t count_ = 0;
+  int moves_ = 0;
+  bool curved_ = false;
 };
 
 // Reads an appearance stream with PDFium's content tokenizer, following the
@@ -1134,14 +1197,17 @@ class AppearanceReader {
           path.LineTo({run[0], run[1]});
           path.LineTo({run[2], run[3]});
           path.LineTo({run[4], run[5]});
+          path.Curve();
         } else if (op == "v") {
           path.LineTo(path.current());
           path.LineTo({run[0], run[1]});
           path.LineTo({run[2], run[3]});
+          path.Curve();
         } else if (op == "y") {
           path.LineTo({run[0], run[1]});
           path.LineTo({run[2], run[3]});
           path.LineTo({run[2], run[3]});
+          path.Curve();
         } else if (op == "h") {
           path.Close();
         } else if (op == "re") {
@@ -1361,14 +1427,17 @@ class AppearanceReader {
         path.LineTo(point(4));
         path.LineTo(point(2));
         path.LineTo(point(0));
+        path.Curve();
       } else if (op == "v") {
         path.LineTo(path.current());
         path.LineTo(point(2));
         path.LineTo(point(0));
+        path.Curve();
       } else if (op == "y") {
         path.LineTo(point(2));
         path.LineTo(point(0));
         path.LineTo(point(0));
+        path.Curve();
       } else if (op == "h") {
         path.Close();
       } else if (op == "re") {
@@ -1376,8 +1445,9 @@ class AppearanceReader {
       } else if (op == "W" || op == "W*") {
         path.Clip();
       } else if (op == "S" || op == "B" || op == "B*") {
+        const bool rect = path.IsRect(state.ctm);
         if (path.Paint(state.round_cap)) {
-          Stroke(state);
+          Stroke(state, rect);
         }
       } else if (op == "s" || op == "b" || op == "b*") {
         if (op == "b*") {
@@ -1385,8 +1455,9 @@ class AppearanceReader {
         } else {
           path.Close();
         }
+        const bool rect = path.IsRect(state.ctm);
         if (path.Paint(state.round_cap)) {
-          Stroke(state);
+          Stroke(state, rect);
         }
       } else if (op == "f" || op == "F" || op == "f*" || op == "n") {
         path.Paint(state.round_cap);
@@ -1555,10 +1626,11 @@ class AppearanceReader {
   // A path stroked with |state|'s stroke colour: the first gives the
   // colour, and a later one in another colour, or in one that cannot be
   // given, makes it mixed.
-  void Stroke(const StyleState& state) {
+  void Stroke(const StyleState& state, bool rect) {
     if (!stroke_.seen) {
       stroke_.seen = true;
       stroke_.color = state.stroke.values;
+      stroke_.rect = rect;
     } else if (state.stroke.values != stroke_.color) {
       stroke_.mixed = true;
     }
@@ -1847,8 +1919,9 @@ void AppendColor(std::string* out, const std::vector<float>& color) {
 // For a free text: ,"appearanceText":{ "fontSize": n, "color": [...],
 // "origin": [x, y], "font": "Helvetica", "fontEmbedded": true } when its
 // appearance shows text, each key left out when the stream gives none; and
-// ,"appearanceStroke":{ "color": [...], "mixed": true } when it strokes a
-// path in a colour that can be given.
+// ,"appearanceStroke":{ "color": [...], "rect": true, "mixed": true } when
+// it strokes a path in a colour that can be given; "rect" when the first
+// path stroked is one closed rectangle with its sides along the axes.
 void AppendAppearanceStyle(std::string* out,
                            Context* context,
                            const CPDF_Dictionary* annot,
@@ -1916,6 +1989,10 @@ void AppendAppearanceStyle(std::string* out,
     out->push_back('{');
     AppendKey(out, "color");
     AppendColor(out, stroke.color);
+    if (stroke.rect) {
+      AppendNextKey(out, "rect");
+      out->append("true");
+    }
     if (stroke.mixed) {
       AppendNextKey(out, "mixed");
       out->append("true");
