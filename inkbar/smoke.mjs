@@ -3369,7 +3369,7 @@ function checkFacts(module, doc, index, label) {
   const ptr = fresh._INK_Annots_Page(doc, 0)
   const annots = JSON.parse(cString(ptr, fresh)).annots
   fresh._INK_Json_Free(ptr)
-  assert.deepEqual(annots[0].appearanceText, { fontSize: 40, color: [0] })
+  assert.deepEqual(annots[0].appearanceText, { fontSize: 40, color: [0], origin: [20, 30], font: 'InkGB1' })
   assert.equal(fresh._INK_Fonts_TakeMisses(), 0, 'INK_Annots_Page loaded a font')
   // A render then asks for the face, as it would have without the report.
   freshRender(fresh, doc)
@@ -5626,12 +5626,13 @@ function savedIds(doc, encrypted = false) {
     assert.equal(truncated, false)
     const at = (number) => annots.find((a) => a.objectNumber === number)
     assert.equal(at(6).appearanceText, undefined, 'a stream that shows no text')
-    assert.deepEqual(at(7).appearanceText, { fontSize: 12, color: [0] })
-    assert.deepEqual(at(8).appearanceText, { fontSize: 10, color: [0.5] })
-    assert.deepEqual(at(9).appearanceText, { fontSize: 15, color: [0, 1, 0, 0] })
-    assert.deepEqual(at(10).appearanceText, { fontSize: 7, color: [0] }, 'a font from the page\'s resources')
+    assert.deepEqual(at(7).appearanceText, { fontSize: 12, color: [0], origin: [0, 0], font: 'Helvetica' })
+    assert.deepEqual(at(8).appearanceText, { fontSize: 10, color: [0.5], origin: [5, 5], font: 'Helvetica' })
+    assert.deepEqual(at(9).appearanceText, { fontSize: 15, color: [0, 1, 0, 0], origin: [0, 0], font: 'Helvetica' })
+    assert.deepEqual(at(10).appearanceText, { fontSize: 7, color: [0], origin: [0, 0], font: 'Helvetica' }, 'a font from the page\'s resources')
     assert.equal(at(11).appearanceText, undefined, 'only a free text')
-    assert.deepEqual(at(19).appearanceText, { fontSize: 24, color: [0, 0, 0, 1] }, 'an appearance /Matrix, and CMYK black from cs')
+    assert.deepEqual(at(19).appearanceText, { fontSize: 24, color: [0, 0, 0, 1], origin: [0, 0], font: 'Helvetica' }, 'an appearance /Matrix, and CMYK black from cs')
+    assert.deepEqual([6, 7, 8, 9, 10, 11, 19].map((n) => at(n).appearanceStroke), Array(7).fill(undefined), 'nothing is stroked')
     assert.deepEqual([at(19).popup, 'popupRef' in at(19)], [true, false], 'a direct /Popup')
     assert.deepEqual([at(7).callout, at(7).fringe, at(7).lineEnding], [[10, 20, 30, 40, 50, null], [1, 2, 3, 4], 'OpenArrow'])
     assert.deepEqual([at(8).lineEnding, at(8).lineEndings], [undefined, ['None', 'OpenArrow']])
@@ -5685,7 +5686,7 @@ function savedIds(doc, encrypted = false) {
     const { annots } = takeJson(m._INK_Annots_Page(doc, 0))
     assert.ok(Date.now() - started < 5000, `100,000 q took ${Date.now() - started} ms`)
     assert.equal(annots[0].appearanceText, undefined, '100,000 saved states')
-    assert.deepEqual(annots[1].appearanceText, { fontSize: 9, color: [0.25] }, 'text after an inline image')
+    assert.deepEqual(annots[1].appearanceText, { fontSize: 9, color: [0.25], origin: [0, 0], font: 'Helvetica' }, 'text after an inline image')
     assert.equal(annots[2].appearanceText, undefined, 'a stream that inflates to 64 MB')
     assert.ok(sameSave(saveWith(doc, NO_INCREMENTAL), before), 'the annotation report changed what a save writes')
   })
@@ -5825,7 +5826,9 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   // nothing about (/XYZ_Custom), a free text whose /RC is a string and one
   // whose /RC is a Flate stream; page 1 a note with a pop-up, the pop-up and
   // a note without one; page 2 values of /Rotate and /RT; page 3 /DS and
-  // appearance graphics states; page 4 language escapes in text. annotation-update-encrypted.pdf is the same file
+  // appearance graphics states; page 4 language escapes in text; page 5 two
+  // highlights with no appearance; page 6 appearances that paint forms.
+  // annotation-update-encrypted.pdf is the same file
   // AES-256 encrypted by qpdf, with an empty user password; qpdf numbered its
   // objects afresh, so object numbers come from the report.
   const richText =
@@ -6019,7 +6022,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   }
   // Page 3: /DS as a string and as a number; appearances whose own
   // /ExtGState sets /ca, /CA and /BM, has none, is written indirectly (its
-  // /BM an array), sits only in a form the appearance paints (not entered),
+  // /BM an array), sits only in a form the appearance paints (entered),
   // and has 65 entries (cut at 64). The report writes nothing.
   for (const [label, bytes, isEncrypted] of [
     ['plain', plain, false],
@@ -6036,7 +6039,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
           [undefined, { fill: [0.5], stroke: [1] }, ['Multiply'], undefined],
           [undefined, undefined, undefined, undefined],
           [undefined, { fill: [0.25], stroke: [] }, ['Screen'], undefined],
-          [undefined, undefined, undefined, undefined],
+          [undefined, { fill: [0.1], stroke: [] }, ['Lighten'], undefined],
           [undefined, { fill: [0.5], stroke: [] }, undefined, true],
         ],
         `${label}: default style and graphics states`,
@@ -6173,7 +6176,8 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     }
   }
   // Page 6: appearanceForms. A highlight whose appearance paints a form that
-  // sets /BM /Multiply inside it; a square that sets Multiply itself and then
+  // sets /BM /Multiply inside it, which the blend facts include; a square
+  // that sets Multiply itself and then
   // paints that form; one that paints an image only; one with no XObject;
   // one that names a form but paints only an image and an inline image.
   // Then the shape of Inkbar's own translucent group (q, the opacity state,
@@ -6188,7 +6192,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       assert.deepEqual(
         formFacts(doc),
         [
-          ['Highlight', true, undefined, undefined, undefined],
+          ['Highlight', true, ['Multiply'], undefined, undefined],
           ['Square', true, ['Multiply'], undefined, undefined],
           ['Square', undefined, undefined, undefined, undefined],
           ['Square', undefined, undefined, undefined, undefined],

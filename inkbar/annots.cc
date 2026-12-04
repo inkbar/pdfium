@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Edward Coleridge Smith
 //
-// See annots.h. The reports read dictionaries directly, and a free text's
-// appearance stream with PDFium's content tokenizer (CPDF_StreamParser),
+// See annots.h. The reports read dictionaries directly, and an appearance
+// stream with PDFium's content tokenizer (CPDF_StreamParser),
 // which loads no font; the draw goes through EPDF_RenderAnnotBitmap, which
 // draws without writing.
 
@@ -125,12 +125,21 @@ constexpr int kMaxFormDepth = 64;
 // one appearance, the forms it paints included; a real appearance nests a
 // handful. Past it the walk stops and gives no style.
 constexpr size_t kMaxSavedStates = 1024;
-// The work one report may spend reading free text appearances: a unit for
-// each token, 1,024 for each form stream read, and one for each 64 bytes
-// stored. A real appearance takes a few hundred; once a report has spent
-// it, the free texts after it get no "appearanceText".
+// The work one report may spend reading appearances: a unit for each token,
+// 1,024 for each form stream read, one for each 64 bytes stored, and
+// kResourceWork for each resource dictionary looked at and each entry read
+// from it. A real appearance takes a few hundred; once a report has spent
+// it, the free texts after it get no "appearanceText" or "appearanceStroke"
+// and the graphics states of the appearances after it are cut.
 constexpr size_t kMaxStyleWork = 16 * 1024 * 1024;
 constexpr size_t kFormWork = 1024;
+// The work of looking for one resource dictionary of an appearance or of a
+// form it paints (its /ExtGState for the graphics states, its /XObject for a
+// form to paint), and of each entry read from one: a reference resolved and
+// a few keys looked up, where a token costs one unit. Charged whether or not
+// the look finds anything, so many appearances with nothing to report still
+// spend the report's work.
+constexpr size_t kResourceWork = 4;
 // The most one appearance or form stream may decode to, and be stored in; a
 // real free text appearance is a few KB. A larger one, or one with a filter
 // other than one FlateDecode, stops the walk.
@@ -143,8 +152,9 @@ constexpr size_t kMaxOperands = 16;
 
 // The most key names an entry lists.
 constexpr size_t kMaxKeys = 256;
-// The most /ExtGState entries read for one appearance, and the most distinct
-// values given in each of "appearanceAlpha"'s lists and "appearanceBlend".
+// The most /ExtGState entries read for one appearance, the forms it paints
+// included, and the most distinct values given in each of
+// "appearanceAlpha"'s lists and "appearanceBlend".
 constexpr size_t kMaxGraphicsStates = 64;
 constexpr size_t kMaxStateValues = 16;
 // The work one report may spend reading /RC streams: each is charged its
@@ -156,21 +166,60 @@ constexpr size_t kMaxRichTextDecodeBytes = 64 * 1024 * 1024;
 constexpr size_t kRichTextStoredCharge = 2 * kMaxTextBytes;
 
 // The text style of the first text an appearance stream shows: the font size
-// scaled to the stream's space (not finite when none) and the fill colour's
-// components (empty when none can be given).
+// scaled to the stream's space (not finite when none), the fill colour's
+// components (empty when none can be given), where the text starts and the
+// font it is shown in.
 struct TextStyle {
   float font_size = NAN;
   std::vector<float> color;
+  // The text origin through the text matrix and the transformation matrix,
+  // the appearance's own /Matrix included: a point of the space ISO 32000-1
+  // 12.5.5 fits onto /Rect.
+  CFX_PointF origin;
+  // The /BaseFont of the font resource the Tf in force names, when it is a
+  // name.
+  std::optional<ByteString> font;
+  // Whether that font's descriptor, or its descendant's, holds a font file.
+  bool font_embedded = false;
+};
+
+// The colour an appearance strokes its paths in: that of the first stroke
+// (empty when it cannot be given), and whether a later stroke used another.
+struct StrokeFacts {
+  bool seen = false;
+  std::vector<float> color;
+  bool mixed = false;
+};
+
+// The graphics states of an appearance and of the forms it paints: the
+// distinct /ca, /CA and /BM values of their /ExtGState entries, how many
+// entries were read, whether a cap or an unreadable form cut them, and
+// whether the appearance's own content paints a form.
+struct StateFacts {
+  std::set<float> fill;
+  std::set<float> stroke;
+  std::set<ByteString> blend;
+  size_t read = 0;
+  bool cut = false;
+  bool paints_form = false;
+};
+
+// What one report keeps of an appearance stream, read once: the style and
+// stroke of a free text's, and the graphics states of any annotation's.
+struct Appearance {
+  RetainPtr<const CPDF_Stream> stream;
+  bool style_read = false;
+  std::optional<TextStyle> text;
+  StrokeFacts stroke;
+  std::optional<StateFacts> states;
 };
 
 // What the annotations of one report share: the document, the page's
-// resources, and each appearance stream's text style, read once a report.
+// resources, and what each appearance stream gave.
 struct Context {
   CPDF_Document* doc;
   RetainPtr<const CPDF_Dictionary> page_resources;
-  std::map<const CPDF_Stream*,
-           std::pair<RetainPtr<const CPDF_Stream>, std::optional<TextStyle>>>
-      styles;
+  std::map<const CPDF_Stream*, Appearance> appearances;
   // What is left of kMaxStyleWork and of kMaxStyleDecodeBytes.
   size_t style_work = kMaxStyleWork;
   size_t style_decode = kMaxStyleDecodeBytes;
@@ -195,17 +244,29 @@ RetainPtr<const CPDF_Dictionary> PageResources(const CPDF_Dictionary* page) {
   return nullptr;
 }
 
-// The part of the graphics state the text style depends on, saved and
-// restored with it by q and Q as PDFium's content parser does.
+// The part of the graphics state the facts depend on, saved and restored
+// with it by q and Q as PDFium's content parser does (its text matrix and
+// text position are part of the state it saves).
 struct StyleState {
   CFX_Matrix ctm;
   CFX_Matrix text_matrix;
+  // The text position and the start of its line, in text space.
+  CFX_PointF text_pos;
+  CFX_PointF text_line;
+  float leading = 0;
+  float rise = 0;
+  float horz_scale = 1;
   bool has_font = false;
   float font_size = 0;
+  // The font resource Tf named, when the resources in force hold it.
+  RetainPtr<const CPDF_Dictionary> font;
   // The fill colour's components; empty when they cannot be given.
   std::vector<float> fill = {0.0f};
   // Whether sc and scn set components of a gray, RGB or CMYK space.
   bool plain_space = true;
+  // The same for the stroke colour and for SC and SCN.
+  std::vector<float> stroke = {0.0f};
+  bool stroke_plain_space = true;
 };
 
 struct Operand {
@@ -216,112 +277,97 @@ struct Operand {
   RetainPtr<const CPDF_Object> object;
 };
 
-// Reads a free text's appearance stream for the style of the first text it
-// shows, with PDFium's content tokenizer and nothing else: no font is loaded
-// and nothing is kept on the document. It follows q and Q, cm, BT, Tm, Tf,
-// the fill colour operators (g, rg, k, cs, sc, scn) and Do of a form, whose
-// /Matrix and resources it applies as PDFium does, and stops at the first
-// operator that shows text (Tj, ', " with a string that is not empty, TJ with
-// a string) once a Tf has set a font. An inline image is stepped over by
-// its bytes. The walk takes its work from |*work|, and stops with no style
-// once that is spent or kMaxSavedStates states are saved.
-class StyleReader {
+bool IsForm(const RetainPtr<const CPDF_Object>& object) {
+  const CPDF_Stream* form = object ? object->AsStream() : nullptr;
+  return form && form->GetDict()->GetNameFor("Subtype") == "Form";
+}
+
+// Whether |font|'s descriptor, or for a Type 0 font its first descendant's,
+// holds a font file stream. Nothing is loaded.
+bool HasFontFile(const CPDF_Dictionary* font) {
+  RetainPtr<const CPDF_Dictionary> holder = pdfium::WrapRetain(font);
+  if (font->GetNameFor("Subtype") == "Type0") {
+    RetainPtr<const CPDF_Array> descendants =
+        ToArray(font->GetDirectObjectFor("DescendantFonts"));
+    holder = descendants ? ToDictionary(descendants->GetDirectObjectAt(0))
+                         : nullptr;
+  }
+  RetainPtr<const CPDF_Dictionary> descriptor =
+      holder ? ToDictionary(holder->GetDirectObjectFor("FontDescriptor"))
+             : nullptr;
+  if (!descriptor) {
+    return false;
+  }
+  for (const char* key : {"FontFile", "FontFile2", "FontFile3"}) {
+    if (ToStream(descriptor->GetDirectObjectFor(key))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Reads an appearance stream with PDFium's content tokenizer and nothing
+// else: no font is loaded and nothing is kept on the document.
+//
+// It always reads the graphics states: the /ExtGState entries of the
+// stream's own /Resources and of those of every form it paints with Do, to
+// any depth, each form's once.
+//
+// With |with_style| (a free text) it reads the whole content, the forms it
+// paints included, for the style of the first text shown and the colour of
+// the paths stroked. It follows q and Q, cm, the text positioning operators
+// (BT, Tm, Td, TD, T*, TL, Ts, Tz, and the line moves of ' and "), Tf, the
+// fill and stroke colour operators (g, rg, k, cs, sc, scn and G, RG, K, CS,
+// SC, SCN) and Do of a form, whose /Matrix and resources it applies as
+// PDFium does. The first text is that of the first operator that shows any
+// (Tj, ', " with a string that is not empty, TJ with one) once a Tf has set
+// a font. A stroke is S, s, B, B*, b or b* with a path that has a segment.
+// An inline image is stepped over by its bytes.
+//
+// Without it only Do and inline images are followed, a form is entered once
+// and content is read only when its XObject resources may hold a form.
+//
+// The walk takes its work from |*work|, and stops once that is spent, a
+// stream cannot be read within the caps or kMaxSavedStates states are
+// saved. A stopped walk gives no style and no stroke.
+class AppearanceReader {
  public:
-  StyleReader(const CPDF_Dictionary* page_resources,
-              size_t* work,
-              size_t* decode)
-      : page_resources_(page_resources), work_(work), decode_(decode) {}
+  AppearanceReader(const CPDF_Dictionary* page_resources,
+                   size_t* work,
+                   size_t* decode,
+                   bool with_style)
+      : page_resources_(page_resources),
+        work_(work),
+        decode_(decode),
+        with_style_(with_style) {}
 
-  std::optional<TextStyle> Read(const CPDF_Stream* stream) {
-    std::optional<TextStyle> style;
-    ReadForm(stream, nullptr, StyleState(), 0, &style);
+  void Read(const CPDF_Stream* stream) {
+    ReadStates(stream);
+    // When the XObject resources (the stream's own, else the page's, as it
+    // is drawn) hold no form among at most kMaxGraphicsStates entries,
+    // nothing more is needed for the graphics states.
+    const bool may_paint = MayPaintForm(stream, nullptr);
+    if (with_style_ || may_paint) {
+      ReadForm(stream, nullptr, StyleState(), 0);
+    }
     if (stopped_) {
-      return std::nullopt;
+      text_.reset();
+      stroke_ = StrokeFacts();
+      // A form may have gone unread.
+      if (may_paint) {
+        states_.cut = true;
+      }
     }
-    return style;
   }
 
-  // Whether |stream|'s own content paints a form XObject with Do, the form
-  // not entered: its operators read with the same tokenizer, caps and work
-  // as a style walk. When its XObject resources (its own, else the page's,
-  // as it is drawn) hold no form among at most kMaxGraphicsStates entries,
-  // the content is not read. nullopt when it had to be read and could not
-  // be within those limits.
-  std::optional<bool> PaintsForm(const CPDF_Stream* stream) {
-    RetainPtr<const CPDF_Dictionary> own =
-        stream->GetDict()->GetDictFor("Resources");
-    const CPDF_Dictionary* resources = CPDF_Form::ChooseResourcesDict(
-        own.Get(), nullptr, page_resources_);
-    RetainPtr<const CPDF_Dictionary> xobjects =
-        CPDF_Form::ChooseResourcesOfType(resources, page_resources_, "XObject");
-    const auto is_form = [](RetainPtr<const CPDF_Object> object) {
-      const CPDF_Stream* form = object ? object->AsStream() : nullptr;
-      return form && form->GetDict()->GetNameFor("Subtype") == "Form";
-    };
-    if (!xobjects) {
-      return false;
-    }
-    {
-      size_t read = 0;
-      bool any = false;
-      CPDF_DictionaryLocker locker(xobjects);
-      for (const auto& item : locker) {
-        if (read++ == kMaxGraphicsStates || is_form(xobjects->GetDirectObjectFor(
-                                                 item.first.AsStringView()))) {
-          any = true;
-          break;
-        }
-      }
-      if (!any) {
-        return false;
-      }
-    }
-    const size_t stored = stream->GetRawSize();
-    if (stored > kMaxAppearanceStoredBytes || !Work(kFormWork) ||
-        !Work(stored / 64)) {
-      return std::nullopt;
-    }
-    std::optional<DataVector<uint8_t>> decoded = inkbar::report::DecodeWhole(
-        stream, std::min(kMaxAppearanceBytes, *decode_));
-    if (!decoded.has_value()) {
-      return std::nullopt;
-    }
-    *decode_ -= decoded->size();
-    const pdfium::span<const uint8_t> data = decoded.value();
-    CPDF_StreamParser parser(data);
-    ByteString name;
-    bool has_name = false;
-    while (true) {
-      const CPDF_StreamParser::ElementType type = parser.ParseNextElement();
-      if (type == CPDF_StreamParser::ElementType::kEndOfData) {
-        return false;
-      }
-      if (!Work(1)) {
-        return std::nullopt;
-      }
-      if (type != CPDF_StreamParser::ElementType::kKeyword) {
-        has_name = type == CPDF_StreamParser::ElementType::kName;
-        if (has_name) {
-          name = PDF_NameDecode(parser.GetWord().Substr(1));
-        }
-        continue;
-      }
-      const ByteStringView op = parser.GetWord();
-      if (op == "Do" && has_name &&
-          is_form(xobjects->GetDirectObjectFor(name.AsStringView()))) {
-        return true;
-      }
-      if (op == "BI" && !SkipInlineImage(&parser, data)) {
-        return std::nullopt;
-      }
-      has_name = false;
-    }
-  }
+  const std::optional<TextStyle>& text() const { return text_; }
+  const StrokeFacts& stroke() const { return stroke_; }
+  const StateFacts& states() const { return states_; }
 
  private:
   // Takes |units| of work; false, and the walk stopped, once it is spent.
   // A walk stopped for another reason takes nothing and leaves what the
-  // report has left for later free texts.
+  // report has left for later annotations.
   bool Work(size_t units) {
     if (stopped_) {
       return false;
@@ -333,6 +379,107 @@ class StyleReader {
     }
     *work_ -= units;
     return true;
+  }
+
+  // Adds the /ca, /CA and /BM of the /ExtGState entries in |stream|'s own
+  // /Resources, each entry resolved when it is a reference, once a walk.
+  // At most kMaxGraphicsStates entries are read over the whole walk and
+  // kMaxStateValues values kept in each list; past either, or once the work
+  // is spent, the facts are cut. The look and each entry read are charged
+  // kResourceWork, whether or not they give a value.
+  void ReadStates(const CPDF_Stream* stream) {
+    if (!states_read_.insert(stream).second) {
+      return;
+    }
+    if (!Work(kResourceWork)) {
+      states_.cut = true;
+      return;
+    }
+    RetainPtr<const CPDF_Dictionary> stream_dict = stream->GetDict();
+    RetainPtr<const CPDF_Object> resources_object =
+        EntryFor(stream_dict.Get(), "Resources");
+    const CPDF_Dictionary* resources =
+        resources_object ? resources_object->AsDictionary() : nullptr;
+    RetainPtr<const CPDF_Object> states_object =
+        EntryFor(resources, "ExtGState");
+    const CPDF_Dictionary* states =
+        states_object ? states_object->AsDictionary() : nullptr;
+    if (!states) {
+      return;
+    }
+    const auto add_number = [this](std::set<float>* values,
+                                   const CPDF_Object* object) {
+      const CPDF_Number* number = ToNumber(object);
+      if (!number || !std::isfinite(number->GetNumber())) {
+        return;
+      }
+      if (values->size() == kMaxStateValues &&
+          !values->count(number->GetNumber())) {
+        states_.cut = true;
+        return;
+      }
+      values->insert(number->GetNumber());
+    };
+    CPDF_DictionaryLocker locker(states);
+    for (const auto& item : locker) {
+      if (states_.read == kMaxGraphicsStates || !Work(kResourceWork)) {
+        states_.cut = true;
+        break;
+      }
+      ++states_.read;
+      RetainPtr<const CPDF_Object> state_object =
+          item.second ? item.second->GetDirect() : nullptr;
+      const CPDF_Dictionary* state =
+          state_object ? state_object->AsDictionary() : nullptr;
+      if (!state) {
+        continue;
+      }
+      add_number(&states_.fill, EntryFor(state, "ca").Get());
+      add_number(&states_.stroke, EntryFor(state, "CA").Get());
+      RetainPtr<const CPDF_Object> bm = EntryFor(state, "BM");
+      if (bm && bm->IsArray()) {
+        bm = bm->AsArray()->GetDirectObjectAt(0);
+      }
+      // A name with no characters names no blend mode.
+      if (!bm || !bm->IsName() || bm->GetString().IsEmpty()) {
+        continue;
+      }
+      if (states_.blend.size() == kMaxStateValues &&
+          !states_.blend.count(bm->GetString())) {
+        states_.cut = true;
+      } else {
+        states_.blend.insert(bm->GetString());
+      }
+    }
+  }
+
+  // Whether the XObject resources |stream|'s content is drawn with may hold
+  // a form: true when one of the first kMaxGraphicsStates entries is a form,
+  // when there are more entries than that, and when the work ran out. The
+  // look and each entry read are charged kResourceWork.
+  bool MayPaintForm(const CPDF_Stream* stream,
+                    const CPDF_Dictionary* parent_resources) {
+    if (!Work(kResourceWork)) {
+      return true;
+    }
+    RetainPtr<const CPDF_Dictionary> own =
+        stream->GetDict()->GetDictFor("Resources");
+    const CPDF_Dictionary* resources = CPDF_Form::ChooseResourcesDict(
+        own.Get(), parent_resources, page_resources_);
+    RetainPtr<const CPDF_Dictionary> xobjects =
+        CPDF_Form::ChooseResourcesOfType(resources, page_resources_, "XObject");
+    if (!xobjects) {
+      return false;
+    }
+    size_t read = 0;
+    CPDF_DictionaryLocker locker(xobjects);
+    for (const auto& item : locker) {
+      if (read++ == kMaxGraphicsStates || !Work(kResourceWork) ||
+          IsForm(xobjects->GetDirectObjectFor(item.first.AsStringView()))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // Steps over an inline image after its BI: its dictionary up to ID, then
@@ -372,49 +519,61 @@ class StyleReader {
     return true;
   }
 
-  // Reads one form with |state| as it stands where it is painted; returns
-  // whether it found text, and then sets |*style|.
-  bool ReadForm(const CPDF_Stream* stream,
+  // Reads one form with |state| as it stands where it is painted. A form
+  // nested past kMaxFormDepth is not read, and the graphics states are then
+  // cut; a form that paints itself is not read again.
+  void ReadForm(const CPDF_Stream* stream,
                 const CPDF_Dictionary* parent_resources,
                 StyleState state,
-                int depth,
-                std::optional<TextStyle>* style) {
-    if (stopped_ || depth > kMaxFormDepth || !chain_.insert(stream).second ||
-        !Work(kFormWork)) {
-      return false;
+                int depth) {
+    if (stopped_) {
+      return;
     }
-    const bool found =
-        ReadContent(stream, parent_resources, std::move(state), depth, style);
+    if (depth > kMaxFormDepth) {
+      states_.cut = true;
+      return;
+    }
+    if (!chain_.insert(stream).second) {
+      return;
+    }
+    if (Work(kFormWork)) {
+      ReadContent(stream, parent_resources, std::move(state), depth);
+    }
     chain_.erase(stream);
-    return found;
   }
 
-  bool ReadContent(const CPDF_Stream* stream,
+  void ReadContent(const CPDF_Stream* stream,
                    const CPDF_Dictionary* parent_resources,
                    StyleState state,
-                   int depth,
-                   std::optional<TextStyle>* style) {
+                   int depth) {
     RetainPtr<const CPDF_Dictionary> dict = stream->GetDict();
     RetainPtr<const CPDF_Dictionary> own = dict->GetDictFor("Resources");
     const CPDF_Dictionary* resources = CPDF_Form::ChooseResourcesDict(
         own.Get(), parent_resources, page_resources_);
     // A form's content starts at its /Matrix, then the CTM it is painted
-    // with; the text matrix starts afresh.
+    // with. Its text matrix, text position, leading, rise and horizontal
+    // scale start afresh, as PDFium starts a form's; the font and the
+    // colours come with it.
     state.ctm = dict->GetMatrixFor("Matrix") * state.ctm;
     state.text_matrix = CFX_Matrix();
+    state.text_pos = CFX_PointF();
+    state.text_line = CFX_PointF();
+    state.leading = 0;
+    state.rise = 0;
+    state.horz_scale = 1;
     // Charged and bounded before anything is decoded: a stream stored or
     // decoding past its cap, or past what the report may still decode, stops
     // the walk.
     const size_t stored = stream->GetRawSize();
     if (stored > kMaxAppearanceStoredBytes || !Work(stored / 64)) {
       stopped_ = true;
-      return false;
+      return;
     }
     std::optional<DataVector<uint8_t>> decoded = inkbar::report::DecodeWhole(
         stream, std::min(kMaxAppearanceBytes, *decode_));
     if (!decoded.has_value()) {
       stopped_ = true;
-      return false;
+      return;
     }
     *decode_ -= decoded->size();
     const pdfium::span<const uint8_t> data = decoded.value();
@@ -427,6 +586,10 @@ class StyleReader {
       std::vector<StyleState>* saved;
       ~Release() { *held -= saved->size(); }
     } release{&saved_held_, &saved};
+    // The path under construction belongs to the content, not to the state
+    // q saves: whether it has a start, and a segment to stroke.
+    bool path_begun = false;
+    bool path_drawn = false;
     const auto number = [&operands](size_t from_end) {
       return from_end < operands.size() &&
                      operands[operands.size() - 1 - from_end].is_number
@@ -437,12 +600,48 @@ class StyleReader {
       return CFX_Matrix(number(5), number(4), number(3), number(2), number(1),
                         number(0));
     };
+    // The |count| numbers that end the operands, in order.
+    const auto components = [&number](size_t count) {
+      std::vector<float> values;
+      for (size_t i = count; i > 0; --i) {
+        values.push_back(number(i - 1));
+      }
+      return values;
+    };
+    // sc, scn, SC and SCN: 1, 3 or 4 numbers in a plain space, else none.
+    const auto set_color = [&operands](bool plain) {
+      std::vector<float> values;
+      const bool all_numbers =
+          std::all_of(operands.begin(), operands.end(),
+                      [](const Operand& o) { return o.is_number; });
+      const size_t count = operands.size();
+      if (plain && all_numbers && (count == 1 || count == 3 || count == 4)) {
+        for (const Operand& o : operands) {
+          values.push_back(o.number);
+        }
+      }
+      return values;
+    };
+    const auto next_line = [&state]() {
+      state.text_line.y -= state.leading;
+      state.text_pos = state.text_line;
+    };
     while (true) {
       const CPDF_StreamParser::ElementType type = parser.ParseNextElement();
       if (type == CPDF_StreamParser::ElementType::kEndOfData || !Work(1)) {
-        return false;
+        return;
       }
       if (type != CPDF_StreamParser::ElementType::kKeyword) {
+        if (!with_style_) {
+          // Only the name Do takes is needed, and only as the last operand.
+          operands.clear();
+          if (type == CPDF_StreamParser::ElementType::kName) {
+            Operand operand;
+            operand.name = PDF_NameDecode(parser.GetWord().Substr(1));
+            operands.push_back(std::move(operand));
+          }
+          continue;
+        }
         if (operands.size() == kMaxOperands) {
           operands.erase(operands.begin());
         }
@@ -460,10 +659,40 @@ class StyleReader {
       }
       const ByteString op(parser.GetWord());
       const Operand* last = operands.empty() ? nullptr : &operands.back();
-      if (op == "q") {
+      if (op == "Do") {
+        RetainPtr<const CPDF_Dictionary> xobjects =
+            CPDF_Form::ChooseResourcesOfType(resources, page_resources_,
+                                             "XObject");
+        RetainPtr<const CPDF_Stream> form =
+            xobjects && last && !last->is_number && !last->object
+                ? ToStream(xobjects->GetDirectObjectFor(
+                      last->name.AsStringView()))
+                : nullptr;
+        if (form && form->GetDict()->GetNameFor("Subtype") == "Form") {
+          if (depth == 0) {
+            states_.paints_form = true;
+          }
+          ReadStates(form.Get());
+          // For the graphics states alone a form is entered once, and only
+          // when it may paint a form itself.
+          if (with_style_ || (entered_.insert(form.Get()).second &&
+                              MayPaintForm(form.Get(), resources))) {
+            ReadForm(form.Get(), resources, state, depth + 1);
+          }
+          if (stopped_) {
+            return;
+          }
+        }
+      } else if (op == "BI") {
+        if (!SkipInlineImage(&parser, data)) {
+          return;
+        }
+      } else if (!with_style_) {
+        // Nothing else matters to the graphics states.
+      } else if (op == "q") {
         if (saved_held_ == kMaxSavedStates) {
           stopped_ = true;
-          return false;
+          return;
         }
         saved.push_back(state);
         ++saved_held_;
@@ -475,95 +704,158 @@ class StyleReader {
         }
       } else if (op == "cm") {
         state.ctm = matrix() * state.ctm;
-      } else if (op == "BT") {
-        state.text_matrix = CFX_Matrix();
-      } else if (op == "Tm") {
-        state.text_matrix = matrix();
+      } else if (op == "BT" || op == "Tm") {
+        state.text_matrix = op == "Tm" ? matrix() : CFX_Matrix();
+        state.text_pos = CFX_PointF();
+        state.text_line = CFX_PointF();
+      } else if (op == "Td" || op == "TD") {
+        state.text_line += CFX_PointF(number(1), number(0));
+        state.text_pos = state.text_line;
+        if (op == "TD") {
+          state.leading = -number(0);
+        }
+      } else if (op == "TL") {
+        state.leading = number(0);
+      } else if (op == "T*") {
+        next_line();
+      } else if (op == "Ts") {
+        state.rise = number(0);
+      } else if (op == "Tz") {
+        if (operands.size() == 1) {
+          state.horz_scale = number(0) / 100;
+        }
       } else if (op == "Tf") {
         state.has_font = true;
         state.font_size = number(0);
+        state.font = nullptr;
+        const Operand* name =
+            operands.size() >= 2 ? &operands[operands.size() - 2] : nullptr;
+        if (name && !name->is_number && !name->object) {
+          RetainPtr<const CPDF_Dictionary> fonts =
+              CPDF_Form::ChooseResourcesOfType(resources, page_resources_,
+                                               "Font");
+          state.font = fonts ? ToDictionary(fonts->GetDirectObjectFor(
+                                   name->name.AsStringView()))
+                             : nullptr;
+        }
       } else if (op == "g" || op == "rg" || op == "k") {
-        const size_t count = op == "g" ? 1 : op == "rg" ? 3 : 4;
-        state.fill.clear();
-        for (size_t i = count; i > 0; --i) {
-          state.fill.push_back(number(i - 1));
-        }
+        state.fill = components(op == "g" ? 1 : op == "rg" ? 3 : 4);
         state.plain_space = true;
+      } else if (op == "G" || op == "RG" || op == "K") {
+        state.stroke = components(op == "G" ? 1 : op == "RG" ? 3 : 4);
+        state.stroke_plain_space = true;
       } else if (op == "cs") {
-        SetFillSpace(resources, last ? last->name : ByteString(), &state);
+        SetSpace(resources, last ? last->name : ByteString(), &state.fill,
+                 &state.plain_space);
+      } else if (op == "CS") {
+        SetSpace(resources, last ? last->name : ByteString(), &state.stroke,
+                 &state.stroke_plain_space);
       } else if (op == "sc" || op == "scn") {
-        const bool all_numbers =
-            std::all_of(operands.begin(), operands.end(),
-                        [](const Operand& o) { return o.is_number; });
-        const size_t count = operands.size();
-        state.fill.clear();
-        if (state.plain_space && all_numbers &&
-            (count == 1 || count == 3 || count == 4)) {
-          for (const Operand& o : operands) {
-            state.fill.push_back(o.number);
-          }
+        state.fill = set_color(state.plain_space);
+      } else if (op == "SC" || op == "SCN") {
+        state.stroke = set_color(state.stroke_plain_space);
+      } else if (op == "m" || op == "re") {
+        path_begun = true;
+        path_drawn = path_drawn || op == "re";
+      } else if (op == "l" || op == "c" || op == "v" || op == "y") {
+        // PDFium drops a segment of a path that has no start.
+        path_drawn = path_drawn || path_begun;
+      } else if (op == "S" || op == "s" || op == "B" || op == "B*" ||
+                 op == "b" || op == "b*") {
+        if (path_drawn) {
+          Stroke(state);
         }
-      } else if (op == "Do") {
-        RetainPtr<const CPDF_Dictionary> xobjects =
-            CPDF_Form::ChooseResourcesOfType(resources, page_resources_,
-                                             "XObject");
-        RetainPtr<const CPDF_Stream> form =
-            xobjects && last && !last->is_number && !last->object
-                ? ToStream(xobjects->GetDirectObjectFor(
-                      last->name.AsStringView()))
-                : nullptr;
-        if (form && form->GetDict()->GetNameFor("Subtype") == "Form" &&
-            ReadForm(form.Get(), resources, state, depth + 1, style)) {
-          return true;
+        path_begun = false;
+        path_drawn = false;
+      } else if (op == "f" || op == "F" || op == "f*" || op == "n") {
+        path_begun = false;
+        path_drawn = false;
+      } else if (op == "Tj" || op == "'" || op == "\"" || op == "TJ") {
+        if (op != "Tj" && op != "TJ") {
+          next_line();
         }
-        if (stopped_) {
-          return false;
-        }
-      } else if (op == "BI") {
-        if (!SkipInlineImage(&parser, data)) {
-          return false;
-        }
-      } else if ((op == "Tj" || op == "'" || op == "\"" || op == "TJ") &&
-                 state.has_font && Shows(op, last)) {
-        style->emplace();
-        (*style)->font_size =
-            state.font_size * (state.text_matrix * state.ctm).GetYUnit();
-        (*style)->color = state.fill;
-        return true;
+        ShowText(op == "TJ", last, &state);
       }
       operands.clear();
     }
   }
 
-  // Whether the text operator |op| with its last operand |last| makes PDFium
-  // add a text object: a string that is not empty, or for TJ an array that
-  // holds a string.
-  static bool Shows(const ByteString& op, const Operand* last) {
+  // A text showing operator with its last operand |last|. PDFium adds a
+  // text object for a string that is not empty, or for TJ an array that
+  // holds one, once a font is set; the first one gives the style. The
+  // numbers of a TJ array ahead of its first such string move the text
+  // position first, as PDFium moves it for horizontal text.
+  void ShowText(bool positioned, const Operand* last, StyleState* state) {
     const CPDF_Object* object = last ? last->object.Get() : nullptr;
     if (!object) {
-      return false;
+      return;
     }
-    if (op != "TJ") {
-      return object->IsString() && !object->GetString().IsEmpty();
-    }
-    const CPDF_Array* array = object->AsArray();
-    for (size_t i = 0; array && i < array->size(); ++i) {
-      RetainPtr<const CPDF_Object> entry = array->GetDirectObjectAt(i);
-      if (entry && entry->IsString()) {
-        return true;
+    bool shows = false;
+    if (!positioned) {
+      shows = object->IsString() && !object->GetString().IsEmpty();
+    } else if (const CPDF_Array* array = object->AsArray()) {
+      bool any_string = false;
+      float kerning = 0;
+      for (size_t i = 0; i < array->size(); ++i) {
+        RetainPtr<const CPDF_Object> entry = array->GetDirectObjectAt(i);
+        if (!entry) {
+          continue;
+        }
+        if (!entry->IsString()) {
+          kerning += entry->GetNumber();
+          continue;
+        }
+        any_string = true;
+        if (!entry->GetString().IsEmpty()) {
+          shows = true;
+          break;
+        }
+      }
+      if (kerning != 0 && (state->has_font || !any_string)) {
+        state->text_pos.x -=
+            kerning * state->font_size / 1000 * state->horz_scale;
       }
     }
-    return false;
+    if (!shows || !state->has_font || text_.has_value()) {
+      return;
+    }
+    text_.emplace();
+    text_->font_size =
+        state->font_size * (state->text_matrix * state->ctm).GetYUnit();
+    text_->color = state->fill;
+    text_->origin = state->ctm.Transform(state->text_matrix.Transform(
+        CFX_PointF(state->text_pos.x, state->text_pos.y + state->rise)));
+    if (state->font) {
+      RetainPtr<const CPDF_Object> base =
+          state->font->GetDirectObjectFor("BaseFont");
+      if (base && base->IsName()) {
+        text_->font = base->GetString();
+      }
+      text_->font_embedded = HasFontFile(state->font.Get());
+    }
   }
 
-  // cs: the fill space |name| and its initial colour. A device, calibrated
-  // or ICC based gray, RGB or CMYK space takes components; any other leaves
-  // the colour unknown.
-  void SetFillSpace(const CPDF_Dictionary* resources,
-                    const ByteString& name,
-                    StyleState* state) {
-    state->fill.clear();
-    state->plain_space = false;
+  // A path stroked with |state|'s stroke colour: the first gives the
+  // colour, and a later one in another colour, or in one that cannot be
+  // given, makes it mixed.
+  void Stroke(const StyleState& state) {
+    if (!stroke_.seen) {
+      stroke_.seen = true;
+      stroke_.color = state.stroke;
+    } else if (state.stroke != stroke_.color) {
+      stroke_.mixed = true;
+    }
+  }
+
+  // cs and CS: the colour space |name| and its initial colour. A device,
+  // calibrated or ICC based gray, RGB or CMYK space takes components; any
+  // other leaves the colour unknown.
+  void SetSpace(const CPDF_Dictionary* resources,
+                const ByteString& name,
+                std::vector<float>* color,
+                bool* plain_space) {
+    color->clear();
+    *plain_space = false;
     size_t components = 0;
     if (name == "DeviceGray" || name == "G") {
       components = 1;
@@ -584,7 +876,8 @@ class StyleReader {
       } else if (family == "CalRGB") {
         components = 3;
       } else if (family == "ICCBased") {
-        RetainPtr<const CPDF_Stream> profile = ToStream(space->GetDirectObjectAt(1));
+        RetainPtr<const CPDF_Stream> profile =
+            ToStream(space->GetDirectObjectAt(1));
         const int n = profile ? profile->GetDict()->GetIntegerFor("N") : 0;
         if (n == 1 || n == 3 || n == 4) {
           components = n;
@@ -594,93 +887,228 @@ class StyleReader {
     if (components == 0) {
       return;
     }
-    state->plain_space = true;
+    *plain_space = true;
     // The initial colour: black, which is 1 in K for CMYK.
-    state->fill.assign(components, 0.0f);
+    color->assign(components, 0.0f);
     if (components == 4) {
-      state->fill[3] = 1.0f;
+      (*color)[3] = 1.0f;
     }
   }
 
   const CPDF_Dictionary* const page_resources_;
   size_t* const work_;
   size_t* const decode_;
+  const bool with_style_;
   // The states q holds saved over the whole walk.
   size_t saved_held_ = 0;
-  // The work or the saved states ran out: no style is given.
+  // The work or the saved states ran out, or a stream could not be read: no
+  // style is given.
   bool stopped_ = false;
   // The forms being read, outermost first, so a form that paints itself
   // stops.
   std::set<const CPDF_Stream*> chain_;
+  // The streams whose /ExtGState was read, and without |with_style_| the
+  // forms entered.
+  std::set<const CPDF_Stream*> states_read_;
+  std::set<const CPDF_Stream*> entered_;
+  std::optional<TextStyle> text_;
+  StrokeFacts stroke_;
+  StateFacts states_;
 };
 
-// The text style of |annot|'s normal appearance, as CPDF_Annot chooses it
-// (/AP /N, or its state under /AS), read with the page's resources as the
-// fallback, as it is drawn; nullopt when it has none or shows no text.
-const std::optional<TextStyle>& AppearanceStyle(Context* context,
-                                                const CPDF_Dictionary* annot) {
-  static const std::optional<TextStyle> kNone;
-  RetainPtr<CPDF_Stream> stream =
-      GetAnnotAP(annot, CPDF_Annot::AppearanceMode::kNormal);
-  if (!stream) {
-    return kNone;
-  }
-  const auto known = context->styles.find(stream.Get());
-  if (known != context->styles.end()) {
-    return known->second.second;
-  }
-  std::optional<TextStyle> style =
-      StyleReader(context->page_resources.Get(), &context->style_work,
-                  &context->style_decode)
-          .Read(stream.Get());
+// What the report keeps for |stream|, made on first use.
+Appearance* AppearanceFor(Context* context,
+                          RetainPtr<const CPDF_Stream> stream) {
   const CPDF_Stream* key = stream.Get();
-  return context->styles
-      .emplace(key, std::make_pair(RetainPtr<const CPDF_Stream>(std::move(stream)),
-                                   std::move(style)))
-      .first->second.second;
+  Appearance* appearance = &context->appearances[key];
+  if (!appearance->stream) {
+    appearance->stream = std::move(stream);
+  }
+  return appearance;
 }
 
-// ,"appearanceText":{ "fontSize": n, "color": [...] } for a free text whose
-// appearance shows text; each key left out when the stream gives none.
-void AppendAppearanceText(std::string* out,
-                          Context* context,
-                          const CPDF_Dictionary* annot,
-                          Budget* budget,
-                          bool* cut) {
+// The style and stroke of |annot|'s normal appearance, as CPDF_Annot chooses
+// it (/AP /N, or its state under /AS), read with the page's resources as the
+// fallback, as it is drawn; nullptr when it has none. The same walk gives
+// the stream's graphics states, kept for AppearanceStates().
+const Appearance* AppearanceStyle(Context* context,
+                                  const CPDF_Dictionary* annot) {
+  RetainPtr<const CPDF_Stream> stream =
+      GetAnnotAP(annot, CPDF_Annot::AppearanceMode::kNormal);
+  if (!stream) {
+    return nullptr;
+  }
+  Appearance* appearance = AppearanceFor(context, std::move(stream));
+  if (!appearance->style_read) {
+    AppearanceReader reader(context->page_resources.Get(),
+                            &context->style_work, &context->style_decode,
+                            /*with_style=*/true);
+    reader.Read(appearance->stream.Get());
+    appearance->style_read = true;
+    appearance->text = reader.text();
+    appearance->stroke = reader.stroke();
+    if (!appearance->states.has_value()) {
+      appearance->states = reader.states();
+    }
+  }
+  return appearance;
+}
+
+// The graphics states of the appearance |stream| and of the forms it
+// paints.
+const StateFacts& AppearanceStates(Context* context,
+                                   RetainPtr<const CPDF_Stream> stream) {
+  Appearance* appearance = AppearanceFor(context, std::move(stream));
+  if (!appearance->states.has_value()) {
+    AppearanceReader reader(context->page_resources.Get(),
+                            &context->style_work, &context->style_decode,
+                            /*with_style=*/false);
+    reader.Read(appearance->stream.Get());
+    appearance->states = reader.states();
+  }
+  return appearance->states.value();
+}
+
+bool FourFiniteNumbers(const CPDF_Array* array) {
+  if (!array || array->size() != 4) {
+    return false;
+  }
+  for (size_t i = 0; i < 4; ++i) {
+    const CPDF_Number* number = ToNumber(array->GetDirectObjectAt(i).Get());
+    if (!number || !std::isfinite(number->GetNumber())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Where |point| of the appearance |stream|'s space, its /Matrix applied,
+// lies on the page: through the matrix that fits the /BBox under the
+// /Matrix onto the annotation's /Rect (ISO 32000-1 12.5.5, algorithm 8.1),
+// made as CPDF_Annot makes it to draw the appearance. nullopt when /Rect or
+// /BBox is not four finite numbers, either box has no width or height (less
+// than the 0.001 under which CFX_Matrix::MatchRect() stops fitting), or a
+// value is not finite. The page's /Rotate and the NoRotate flag play no
+// part: the point is in user space.
+std::optional<CFX_PointF> PointOnPage(const CPDF_Dictionary* annot,
+                                      const CPDF_Stream* stream,
+                                      const CFX_PointF& point) {
+  constexpr float kNoSize = 0.001f;
+  RetainPtr<const CPDF_Dictionary> dict = stream->GetDict();
+  RetainPtr<const CPDF_Object> rect_object = EntryFor(annot, "Rect");
+  RetainPtr<const CPDF_Object> bbox_object = EntryFor(dict.Get(), "BBox");
+  const CPDF_Array* rect_array = rect_object ? rect_object->AsArray() : nullptr;
+  const CPDF_Array* bbox_array = bbox_object ? bbox_object->AsArray() : nullptr;
+  if (!FourFiniteNumbers(rect_array) || !FourFiniteNumbers(bbox_array)) {
+    return std::nullopt;
+  }
+  CFX_FloatRect rect = rect_array->GetRect();
+  rect.Normalize();
+  const CFX_FloatRect bbox =
+      dict->GetMatrixFor("Matrix").TransformRect(bbox_array->GetRect());
+  for (const CFX_FloatRect& box : {rect, bbox}) {
+    if (!std::isfinite(box.left) || !std::isfinite(box.bottom) ||
+        !std::isfinite(box.right) || !std::isfinite(box.top) ||
+        !(box.right - box.left >= kNoSize) ||
+        !(box.top - box.bottom >= kNoSize)) {
+      return std::nullopt;
+    }
+  }
+  CFX_Matrix fit;
+  fit.MatchRect(rect, bbox);
+  const CFX_PointF on_page = fit.Transform(point);
+  if (!std::isfinite(on_page.x) || !std::isfinite(on_page.y)) {
+    return std::nullopt;
+  }
+  return on_page;
+}
+
+void AppendColor(std::string* out, const std::vector<float>& color) {
+  out->push_back('[');
+  for (size_t i = 0; i < color.size(); ++i) {
+    if (i > 0) {
+      out->push_back(',');
+    }
+    inkbar::json::AppendShortestNumber(out, color[i]);
+  }
+  out->push_back(']');
+}
+
+// For a free text: ,"appearanceText":{ "fontSize": n, "color": [...],
+// "origin": [x, y], "font": "Helvetica", "fontEmbedded": true } when its
+// appearance shows text, each key left out when the stream gives none; and
+// ,"appearanceStroke":{ "color": [...], "mixed": true } when it strokes a
+// path in a colour that can be given.
+void AppendAppearanceStyle(std::string* out,
+                           Context* context,
+                           const CPDF_Dictionary* annot,
+                           Budget* budget,
+                           bool* cut) {
   if (annot->GetNameFor("Subtype") != "FreeText") {
     return;
   }
-  const std::optional<TextStyle>& style = AppearanceStyle(context, annot);
-  if (!style.has_value()) {
+  const Appearance* appearance = AppearanceStyle(context, annot);
+  if (!appearance) {
     return;
   }
-  // The keys and at most five numbers.
-  if (!budget->Take(kItemCost + 5 * 16)) {
-    *cut = true;
-    return;
-  }
-  std::string body;
-  if (std::isfinite(style->font_size)) {
-    AppendNextKey(&body, "fontSize");
-    inkbar::json::AppendShortestNumber(&body, style->font_size);
-  }
-  if (!style->color.empty()) {
-    AppendNextKey(&body, "color");
-    body.push_back('[');
-    for (size_t i = 0; i < style->color.size(); ++i) {
-      if (i > 0) {
-        body.push_back(',');
-      }
-      inkbar::json::AppendShortestNumber(&body, style->color[i]);
+  if (appearance->text.has_value()) {
+    const TextStyle& style = appearance->text.value();
+    // The keys and at most seven numbers.
+    if (!budget->Take(kItemCost + 7 * 16)) {
+      *cut = true;
+      return;
     }
-    body.push_back(']');
+    std::string body;
+    if (std::isfinite(style.font_size)) {
+      AppendNextKey(&body, "fontSize");
+      inkbar::json::AppendShortestNumber(&body, style.font_size);
+    }
+    if (!style.color.empty()) {
+      AppendNextKey(&body, "color");
+      AppendColor(&body, style.color);
+    }
+    const std::optional<CFX_PointF> origin =
+        PointOnPage(annot, appearance->stream.Get(), style.origin);
+    if (origin.has_value()) {
+      AppendNextKey(&body, "origin");
+      body.push_back('[');
+      inkbar::json::AppendShortestNumber(&body, origin->x);
+      body.push_back(',');
+      inkbar::json::AppendShortestNumber(&body, origin->y);
+      body.push_back(']');
+    }
+    if (style.font.has_value()) {
+      AppendNextKey(&body, "font");
+      AppendFileName(&body, style.font.value(), budget, cut);
+    }
+    if (style.font_embedded) {
+      AppendNextKey(&body, "fontEmbedded");
+      body.append("true");
+    }
+    AppendNextKey(out, "appearanceText");
+    out->push_back('{');
+    if (!body.empty()) {
+      out->append(body, 1, std::string::npos);
+    }
+    out->push_back('}');
   }
-  AppendNextKey(out, "appearanceText");
-  out->push_back('{');
-  if (!body.empty()) {
-    out->append(body, 1, std::string::npos);
+  const StrokeFacts& stroke = appearance->stroke;
+  if (stroke.seen && !stroke.color.empty()) {
+    // The keys and at most four numbers.
+    if (!budget->Take(kItemCost + 4 * 16)) {
+      *cut = true;
+      return;
+    }
+    AppendNextKey(out, "appearanceStroke");
+    out->push_back('{');
+    AppendKey(out, "color");
+    AppendColor(out, stroke.color);
+    if (stroke.mixed) {
+      AppendNextKey(out, "mixed");
+      out->append("true");
+    }
+    out->push_back('}');
   }
-  out->push_back('}');
 }
 
 // ,"defaultAppearanceFont": the /BaseFont of the font the annotation's own
@@ -794,14 +1222,16 @@ void AppendRichText(std::string* out,
       kMaxTextBytes, budget, cut);
 }
 
-// ,"appearanceAlpha":{ "fill": [...], "stroke": [...] } and
-// ,"appearanceBlend":[...]: the distinct /ca, /CA and /BM values of the
-// /ExtGState dictionaries in the own /Resources of the annotation's /AP /N
-// when that is a stream, each list in ascending or byte order. Forms the
-// appearance paints are not entered, and no content is parsed. At most
-// kMaxGraphicsStates entries are read and kMaxStateValues values kept in each
-// list; past either |*cut| is set. Each key is absent when it has nothing.
+// ,"appearanceAlpha":{ "fill": [...], "stroke": [...] },
+// ,"appearanceBlend":[...] and ,"appearanceForms":true for an annotation
+// whose /AP /N is a stream: the distinct /ca, /CA and /BM values of the
+// /ExtGState dictionaries in that stream's own /Resources and in those of
+// every form it paints, each list in ascending or byte order, and whether
+// its own content paints a form. Read by AppearanceReader with the report's
+// appearance work; facts a cap cut, or a form that could not be read within
+// the limits, set |*cut|. Each key is absent when it has nothing.
 void AppendGraphicsStates(std::string* out,
+                          Context* context,
                           const CPDF_Dictionary* annot,
                           Budget* budget,
                           bool* cut) {
@@ -812,62 +1242,10 @@ void AppendGraphicsStates(std::string* out,
   if (!stream) {
     return;
   }
-  RetainPtr<const CPDF_Dictionary> stream_dict = stream->GetDict();
-  RetainPtr<const CPDF_Object> resources_object =
-      EntryFor(stream_dict.Get(), "Resources");
-  const CPDF_Dictionary* resources =
-      resources_object ? resources_object->AsDictionary() : nullptr;
-  RetainPtr<const CPDF_Object> states_object =
-      EntryFor(resources, "ExtGState");
-  const CPDF_Dictionary* states =
-      states_object ? states_object->AsDictionary() : nullptr;
-  if (!states) {
-    return;
-  }
-  std::set<float> fill;
-  std::set<float> stroke;
-  std::set<ByteString> blend;
-  const auto add_number = [cut](std::set<float>* values,
-                                const CPDF_Object* object) {
-    const CPDF_Number* number = ToNumber(object);
-    if (!number || !std::isfinite(number->GetNumber())) {
-      return;
-    }
-    if (values->size() == kMaxStateValues &&
-        !values->count(number->GetNumber())) {
-      *cut = true;
-      return;
-    }
-    values->insert(number->GetNumber());
-  };
-  size_t read = 0;
-  CPDF_DictionaryLocker locker(states);
-  for (const auto& item : locker) {
-    if (read == kMaxGraphicsStates) {
-      *cut = true;
-      break;
-    }
-    ++read;
-    RetainPtr<const CPDF_Object> state_object =
-        item.second ? item.second->GetDirect() : nullptr;
-    const CPDF_Dictionary* state =
-        state_object ? state_object->AsDictionary() : nullptr;
-    if (!state) {
-      continue;
-    }
-    add_number(&fill, EntryFor(state, "ca").Get());
-    add_number(&stroke, EntryFor(state, "CA").Get());
-    RetainPtr<const CPDF_Object> bm = EntryFor(state, "BM");
-    if (bm && bm->IsArray()) {
-      bm = bm->AsArray()->GetDirectObjectAt(0);
-    }
-    if (bm && bm->IsName()) {
-      if (blend.size() == kMaxStateValues && !blend.count(bm->GetString())) {
-        *cut = true;
-      } else {
-        blend.insert(bm->GetString());
-      }
-    }
+  const StateFacts& states =
+      AppearanceStates(context, pdfium::WrapRetain(stream));
+  if (states.cut) {
+    *cut = true;
   }
   const auto append_numbers = [out](const std::set<float>& values) {
     out->push_back('[');
@@ -881,21 +1259,22 @@ void AppendGraphicsStates(std::string* out,
     }
     out->push_back(']');
   };
-  if (!fill.empty() || !stroke.empty()) {
+  if (!states.fill.empty() || !states.stroke.empty()) {
     // The keys and at most 32 numbers.
-    if (!budget->Take(kItemCost + (fill.size() + stroke.size()) * 16)) {
+    if (!budget->Take(kItemCost +
+                      (states.fill.size() + states.stroke.size()) * 16)) {
       *cut = true;
       return;
     }
     AppendNextKey(out, "appearanceAlpha");
     out->push_back('{');
     AppendKey(out, "fill");
-    append_numbers(fill);
+    append_numbers(states.fill);
     AppendNextKey(out, "stroke");
-    append_numbers(stroke);
+    append_numbers(states.stroke);
     out->push_back('}');
   }
-  if (!blend.empty()) {
+  if (!states.blend.empty()) {
     if (!budget->Take(kItemCost)) {
       *cut = true;
       return;
@@ -903,7 +1282,7 @@ void AppendGraphicsStates(std::string* out,
     AppendNextKey(out, "appearanceBlend");
     out->push_back('[');
     bool first = true;
-    for (const ByteString& name : blend) {
+    for (const ByteString& name : states.blend) {
       if (!first) {
         out->push_back(',');
       }
@@ -912,42 +1291,14 @@ void AppendGraphicsStates(std::string* out,
     }
     out->push_back(']');
   }
-}
-
-// ,"appearanceForms":true when the stream "appearanceAlpha" and
-// "appearanceBlend" are read from paints a form XObject with Do, so those
-// facts may not cover every graphics state the appearance uses. Read by
-// StyleReader::PaintsForm with the report's style work; a stream it could
-// not read within its limits sets |*cut|.
-void AppendAppearanceForms(std::string* out,
-                           Context* context,
-                           const CPDF_Dictionary* annot,
-                           Budget* budget,
-                           bool* cut) {
-  RetainPtr<const CPDF_Object> ap_object = EntryFor(annot, "AP");
-  const CPDF_Dictionary* ap = ap_object ? ap_object->AsDictionary() : nullptr;
-  RetainPtr<const CPDF_Object> normal = EntryFor(ap, "N");
-  const CPDF_Stream* stream = normal ? normal->AsStream() : nullptr;
-  if (!stream) {
-    return;
+  if (states.paints_form) {
+    if (!budget->Take(kItemCost)) {
+      *cut = true;
+      return;
+    }
+    AppendNextKey(out, "appearanceForms");
+    out->append("true");
   }
-  const std::optional<bool> paints =
-      StyleReader(context->page_resources.Get(), &context->style_work,
-                  &context->style_decode)
-          .PaintsForm(stream);
-  if (!paints.has_value()) {
-    *cut = true;
-    return;
-  }
-  if (!paints.value()) {
-    return;
-  }
-  if (!budget->Take(kItemCost)) {
-    *cut = true;
-    return;
-  }
-  AppendNextKey(out, "appearanceForms");
-  out->append("true");
 }
 
 // Whether a text string's bytes hold a language escape (ISO 32000-2
@@ -1118,9 +1469,8 @@ void AppendAnnot(std::string* out,
   AppendNumbersFor(out, annot, "RD", "fringe", budget, &cut);
   AppendNameFor(out, annot, "LE", "lineEnding", budget, &cut);
   AppendDefaultAppearanceFont(out, context->doc, annot, budget, &cut);
-  AppendAppearanceText(out, context, annot, budget, &cut);
-  AppendGraphicsStates(out, annot, budget, &cut);
-  AppendAppearanceForms(out, context, annot, budget, &cut);
+  AppendAppearanceStyle(out, context, annot, budget, &cut);
+  AppendGraphicsStates(out, context, annot, budget, &cut);
   AppendTextFor(out, annot, "DS", "defaultStyle", budget, &cut);
   AppendTextEscapes(out, annot, budget, &cut);
   AppendRichText(out, context, annot, budget, &cut);
