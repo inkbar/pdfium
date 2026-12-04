@@ -5796,31 +5796,31 @@ function savedIds(doc, encrypted = false) {
     // Filled, clipped and ended paths are not stroked.
     [() => [form('1 0 0 RG 0 0 10 10 re f 0 0 10 10 re W n S')], undefined],
     // Black when no colour was set.
-    [() => [form('0 0 10 10 re S')], { color: [0] }],
+    [() => [form('0 0 10 10 re S')], { color: [0], rect: true }],
     [() => [form('0 1 0 0 K 0 0 m 10 0 l 10 10 l b*')], { color: [0, 1, 0, 0] }],
     // CS alone keeps the colour there was, read at the stroke and not after it.
-    [() => [form('/DeviceRGB CS 0 0 10 10 re B 0.2 0.4 0.6 SC')], { color: [0] }],
-    [() => [form('0 0 1 RG /DeviceCMYK CS 0 0 10 10 re S')], { color: [0, 0, 1] }],
-    [() => [form('/DeviceRGB CS 0.2 0.4 0.6 SCN 0 0 10 10 re s')], { color: [0.2, 0.4, 0.6] }],
+    [() => [form('/DeviceRGB CS 0 0 10 10 re B 0.2 0.4 0.6 SC')], { color: [0], rect: true }],
+    [() => [form('0 0 1 RG /DeviceCMYK CS 0 0 10 10 re S')], { color: [0, 0, 1], rect: true }],
+    [() => [form('/DeviceRGB CS 0.2 0.4 0.6 SCN 0 0 10 10 re s')], { color: [0.2, 0.4, 0.6], rect: true }],
     // A pattern gives no colour; after a plain colour it makes the stroke mixed.
     [() => [form('/Pattern CS /P0 SCN 0 0 10 10 re S', { resources: tiling })], undefined],
-    [() => [form('1 0 0 RG 0 0 10 10 re S /Pattern CS /P0 SCN 0 0 10 10 re S', { resources: tiling })], { color: [1, 0, 0], mixed: true }],
+    [() => [form('1 0 0 RG 0 0 10 10 re S /Pattern CS /P0 SCN 0 0 10 10 re S', { resources: tiling })], { color: [1, 0, 0], rect: true, mixed: true }],
     // The pattern space alone leaves no colour, whether or not a pattern the resources lack is then named.
     [() => [form('1 0 0 RG /Pattern CS /P0 SCN 0 0 10 10 re S')], undefined],
     // A pattern the resources lack, named in another space, changes nothing.
-    [() => [form('1 0 0 RG /P0 SCN 0 0 10 10 re S')], { color: [1, 0, 0] }],
+    [() => [form('1 0 0 RG /P0 SCN 0 0 10 10 re S')], { color: [1, 0, 0], rect: true }],
     // The same colour twice is one colour; grey and RGB black are two.
-    [() => [form('1 0 0 RG 0 0 10 10 re S 0 0 5 5 re s 1 0 0 RG 0 0 5 5 re B')], { color: [1, 0, 0] }],
-    [() => [form('0 G 0 0 10 10 re S 0 0 0 RG 0 0 5 5 re S')], { color: [0], mixed: true }],
+    [() => [form('1 0 0 RG 0 0 10 10 re S 0 0 5 5 re s 1 0 0 RG 0 0 5 5 re B')], { color: [1, 0, 0], rect: true }],
+    [() => [form('0 G 0 0 10 10 re S 0 0 0 RG 0 0 5 5 re S')], { color: [0], rect: true, mixed: true }],
     // Q puts the stroke colour back.
-    [() => [form('q 1 0 0 RG Q 0 0 10 10 re S')], { color: [0] }],
+    [() => [form('q 1 0 0 RG Q 0 0 10 10 re S')], { color: [0], rect: true }],
     // A form strokes in the colour its caller set, and its own change ends with it.
     [
       (n) => [
         form('0 0 1 RG /Fm Do 0 0 10 10 re S', { resources: `/XObject << /Fm ${n} 0 R >>` }),
         form('0 0 10 10 re S 0 1 0 RG', { resources: '' }),
       ],
-      { color: [0, 0, 1] },
+      { color: [0, 0, 1], rect: true },
     ],
   ]
   assert.deepEqual(
@@ -5832,6 +5832,8 @@ function savedIds(doc, encrypted = false) {
   // Graphics states: values that are dropped, the caps, and forms.
   const states = (entries) => `/ExtGState << ${entries} >>`
   const paint = (content = '0 0 50 50 re f') => content
+  // A painted form's states count as its content names them.
+  const named = (name = 'A') => `/${name} gs 0 0 50 50 re f`
   // The largest float is 3.4028235e38: a longer real reads as infinity. A
   // PDF number has no exponent and no NaN, so infinity is all a file can
   // write.
@@ -5861,7 +5863,7 @@ function savedIds(doc, encrypted = false) {
     [
       (n) => [
         form('/Fm Do', { resources: `${states(numbered(16, (i) => `/ca 0.${10 + i}`))} /XObject << /Fm ${n} 0 R >>` }),
-        form(paint(), { resources: states('/A << /ca 0.5 >>') }),
+        form(named(), { resources: states('/A << /ca 0.5 >>') }),
       ],
       [{ fill: Array.from({ length: 16 }, (_, i) => (10 + i) / 100), stroke: [] }, undefined, true, true],
     ],
@@ -5869,7 +5871,7 @@ function savedIds(doc, encrypted = false) {
     [
       (n) => [
         form('/Fm Do', { resources: `${states(numbered(64, () => '/ca 0.5'))} /XObject << /Fm ${n} 0 R >>` }),
-        form(paint(), { resources: states('/A << /ca 0.25 >>') }),
+        form(named(), { resources: states('/A << /ca 0.25 >>') }),
       ],
       [{ fill: [0.5], stroke: [] }, undefined, true, true],
     ],
@@ -5877,14 +5879,14 @@ function savedIds(doc, encrypted = false) {
     [
       (n) => [
         form('/Fa Do /Fa Do /Fb Do', { resources: `${states(numbered(40, () => '/ca 0.5'))} /XObject << /Fa ${n} 0 R /Fb ${n + 1} 0 R >>` }),
-        form(paint(), { resources: states(numbered(20, () => '/ca 0.25')) }),
+        form(Array.from({ length: 20 }, (_, i) => named(`G${i}`)).join(' '), { resources: states(numbered(20, () => '/ca 0.25')) }),
         form('/Fa Do', { resources: `/XObject << /Fa ${n} 0 R >>` }),
       ],
       [{ fill: [0.25, 0.5], stroke: [] }, undefined, true, undefined],
     ],
     // A form that paints itself is read once, and the entry is cut: PDFium enters it 40 deep and no deeper.
     [
-      (n) => [form('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), form('/Fm Do', { resources: `${states('/A << /BM /Darken >>')} /XObject << /Fm ${n} 0 R >>` })],
+      (n) => [form('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), form('/A gs /Fm Do', { resources: `${states('/A << /BM /Darken >>')} /XObject << /Fm ${n} 0 R >>` })],
       [undefined, ['Darken'], true, true],
     ],
     // A form the resources name and the content does not paint is not read.
@@ -5892,20 +5894,20 @@ function savedIds(doc, encrypted = false) {
       (n) => [form('/Fm gs', { resources: `/XObject << /Fm ${n} 0 R >>` }), form(paint(), { resources: states('/A << /ca 0.5 >>') })],
       [undefined, undefined, undefined, undefined],
     ],
-    // A form that may paint another and cannot be read (a filter the walk does not decode) cuts the entry.
+    // A form that cannot be read (a filter the walk does not decode) cuts the entry, and its states are not counted.
     [
       (n) => [
         form('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }),
         `<< /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << ${states('/A << /ca 0.5 >>')} /XObject << /Fm ${n} 0 R >> >> /Filter /ASCIIHexDecode /Length 13 >>\nstream\n2f466d20446f>\nendstream`,
       ],
-      [{ fill: [0.5], stroke: [] }, undefined, true, true],
+      [undefined, undefined, true, true],
     ],
     // 40 forms that each paint the next twice are each read once: the innermost's state is found.
     [
       (n) => [
         form('/X Do /X Do', { resources: `/XObject << /X ${n} 0 R >>` }),
         ...Array.from({ length: 39 }, (_, i) => form('/X Do /X Do', { resources: `/XObject << /X ${n + i + 1} 0 R >>` })),
-        form(paint(), { resources: states('/A << /BM /Overlay >>') }),
+        form(named(), { resources: states('/A << /BM /Overlay >>') }),
       ],
       [undefined, ['Overlay'], true, undefined],
     ],
@@ -5930,7 +5932,7 @@ function savedIds(doc, encrypted = false) {
       [
         (n) => [
           form(`/Fm Do ${text('5 5 Td (A) Tj')}`, { resources: `${font} /XObject << /Fm ${n} 0 R >>` }),
-          form('/Fm Do', { resources: `${states('/A << /ca 0.5 /BM / >>')} /XObject << /Fm ${n} 0 R >>` }),
+          form('/A gs /Fm Do', { resources: `${states('/A << /ca 0.5 /BM / >>')} /XObject << /Fm ${n} 0 R >>` }),
         ],
       ],
       freeText,
@@ -5955,7 +5957,7 @@ function savedIds(doc, encrypted = false) {
   const box = '/BBox [0 0 50 50]'
   const boxed = (content, options = {}) => form(content, { bbox: box, ...options })
   // A form that fills its box red under a /Darken state.
-  const dark = () => boxed(red, { resources: states('/A << /BM /Darken >>') })
+  const dark = () => boxed(`/A gs ${red}`, { resources: states('/A << /BM /Darken >>') })
   const darkRead = [undefined, undefined, undefined, ['Darken'], true, undefined]
   const painting = (content) => (n) => [boxed(content, { resources: `/XObject << /Fm ${n} 0 R >>` }), dark()]
   const line = '20 w 0 25 m 100 25 l S'
@@ -5986,7 +5988,7 @@ function savedIds(doc, encrypted = false) {
       // /Subtype (Form) is a form.
       [
         'a form whose subtype is a string',
-        (n) => [boxed('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), streamObject(`/Type /XObject /Subtype (Form) ${box} /Resources << ${states('/A << /BM /Darken >>')} >>`, red)],
+        (n) => [boxed('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), streamObject(`/Type /XObject /Subtype (Form) ${box} /Resources << ${states('/A << /BM /Darken >>')} >>`, `/A gs ${red}`)],
         darkRead,
         RED,
       ],
@@ -6129,7 +6131,7 @@ function savedIds(doc, encrypted = false) {
       [
         'a form that strokes in another colour',
         (n) => [form('1 0 0 RG 0 0 10 10 re S /Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), form('0 0 1 RG 0 0 10 10 re S')],
-        [undefined, { color: [1, 0, 0], mixed: true }, undefined, undefined, true, undefined],
+        [undefined, { color: [1, 0, 0], rect: true, mixed: true }, undefined, undefined, true, undefined],
       ],
     ],
     freeText,
@@ -6444,6 +6446,145 @@ function savedIds(doc, encrypted = false) {
     }
   }
 
+  // Whether the first path stroked is the box: one closed subpath of four
+  // straight sides, along the axes once the matrices are applied.
+  {
+    const boxes = [
+      ['0 0 10 10 re S', true],
+      ['0 0 m 10 0 l 10 10 l 0 10 l h S', true],
+      ['0 0 m 10 0 l 10 10 l 0 10 l 0 0 l h S', true],
+      ['0 0 m 10 0 l 10 10 l 0 10 l s', true],
+      ['0 0 m 10 0 l 10 10 l 0 10 l b*', true],
+      // Scaled, and turned a quarter: still along the axes.
+      ['2 0 0 3 5 5 cm 0 0 10 10 re S', true],
+      ['0 1 -1 0 50 0 cm 0 0 10 10 re S', true],
+      // Four sides that are not closed, a line, a triangle.
+      ['0 0 m 10 0 l 10 10 l 0 10 l 0 0 l S', undefined],
+      ['0 0 m 10 0 l S', undefined],
+      ['0 0 m 10 0 l 10 10 l s', undefined],
+      // More in the path than the rectangle.
+      ['0 0 10 10 re 0 20 m 10 20 l S', undefined],
+      ['0 0 10 10 re 20 20 5 5 re S', undefined],
+      ['0 0 10 10 re 5 5 m S', undefined],
+      // Turned or slanted off the axes.
+      ['0.7071 0.7071 -0.7071 0.7071 20 0 cm 0 0 10 10 re S', undefined],
+      ['1 0 0.5 1 0 0 cm 0 0 10 10 re S', undefined],
+      // A curve through the same five points, and a rectangle with no width.
+      ['0 0 m 10 0 10 10 0 10 c h S', undefined],
+      ['0 0 0 10 re S', undefined],
+      // A filled frame and then a stroked leader line; a line and then a box.
+      ['0 0 100 50 re f 0 0 m 10 10 l S', undefined],
+      ['0 0 m 10 0 l S 0 0 10 10 re S', undefined],
+    ]
+    assert.deepEqual(
+      entriesOf(pdfOf(boxes.map(([content]) => () => [form(content)]), freeText)).map((a) => [a.appearanceStroke, a.truncated]),
+      boxes.map(([, rect]) => [rect ? { color: [0], rect: true } : { color: [0] }, undefined]),
+      'whether the first stroked path is a rectangle',
+    )
+    // A rectangle in a form whose /Matrix turns it off the axes is not one,
+    // and a box then a line is mixed only by colour.
+    const turned = (n) => [form('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }), form('0 0 10 10 re S', { extra: '/Matrix [0.7071 0.7071 -0.7071 0.7071 20 0]' })]
+    const boxThenLine = () => [form('1 0 0 RG 0 0 10 10 re S 0 0 1 RG 0 0 m 10 10 l S')]
+    assert.deepEqual(
+      entriesOf(pdfOf([turned, boxThenLine], freeText)).map((a) => a.appearanceStroke),
+      [{ color: [0] }, { color: [1, 0, 0], rect: true, mixed: true }],
+      'a rectangle in a turned form, and a box before a line',
+    )
+  }
+
+  // A painted form's states count as its content names them, and a blend
+  // inside an isolated or knockout group cuts the entry. The fill is red
+  // over a white page: PDFium renders it cyan where /Difference blends
+  // with the page and red where it does not.
+  {
+    const CYAN = [255, 255, 0]
+    const differ = states('/A << /BM /Difference >>')
+    const blended = [undefined, undefined, undefined, ['Difference'], true, undefined]
+    const cutBlend = [undefined, undefined, undefined, ['Difference'], true, true]
+    const unblended = [undefined, undefined, undefined, undefined, true, undefined]
+    const over = (inner, extra = '', top = '/Fm Do', topResources = '') => (n) => [
+      boxed(top, { resources: `${topResources} /XObject << /Fm ${n} 0 R >>` }),
+      boxed(inner, { resources: differ, extra }),
+    ]
+    const isolated = '/Group << /S /Transparency /I true >>'
+    checkDrawn(
+      [
+        ['a state a painted form holds and does not name', over(red), unblended, RED],
+        ['a state a painted form names', over(`/A gs ${red}`), blended, CYAN],
+        ['a state a painted form names by a string', over(`(A) gs ${red}`), blended, CYAN],
+        ['a name a painted form lacks', over(`/B gs ${red}`), unblended, RED],
+        // The appearance's own entries all count.
+        ['a state the appearance holds and does not name', () => [boxed(red, { resources: differ })], [undefined, undefined, undefined, ['Difference'], undefined, undefined], RED],
+        // A form with no resources names its parent's, which is a painted form's.
+        [
+          'a state named from a form with no resources',
+          (n) => [
+            boxed('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>` }),
+            boxed('/G Do', { resources: `${differ} /XObject << /G ${n + 1} 0 R >>` }),
+            streamObject(`/Type /XObject /Subtype /Form ${box}`, `/A gs ${red}`),
+          ],
+          blended,
+          CYAN,
+        ],
+        // Inside an isolated group the blend has nothing of the page to blend with. PDFium does not read /K, and
+        // blends an appearance that is itself an isolated group with the page: both are cut all the same.
+        ['a blend named inside an isolated group', over(`/A gs ${red}`, isolated), cutBlend, RED],
+        ['a blend named inside a group with /I 1', over(`/A gs ${red}`, '/Group << /S /Transparency /I 1 >>'), cutBlend, RED],
+        ['a blend named inside a knockout group', over(`/A gs ${red}`, '/Group << /S /Transparency /K true >>'), cutBlend, CYAN],
+        ['a blend named inside a group that is neither', over(`/A gs ${red}`, '/Group << /S /Transparency /I false /K false >>'), blended, CYAN],
+        ['a blend named inside a group of no kind', over(`/A gs ${red}`, '/Group << /I true >>'), blended, CYAN],
+        ['a state not named inside an isolated group', over(red, isolated), unblended, RED],
+        // Set outside the group, it blends the whole group with the page.
+        [
+          'a blend set before an isolated group is painted',
+          (n) => [boxed('/A gs /Fm Do', { resources: `${differ} /XObject << /Fm ${n} 0 R >>` }), boxed(red, { resources: '', extra: isolated })],
+          blended,
+          CYAN,
+        ],
+        // The appearance itself as an isolated group.
+        ['a blend in an appearance that is an isolated group', () => [boxed(`/A gs ${red}`, { resources: differ, extra: isolated })], [undefined, undefined, undefined, ['Difference'], undefined, true], CYAN],
+        ['Normal in an isolated group', () => [boxed(`/A gs ${red}`, { resources: states('/A << /BM /Normal /ca 0.5 >>'), extra: isolated })], [undefined, undefined, { fill: [0.5], stroke: [] }, ['Normal'], undefined, undefined]],
+        // A form read where it blends with the page, then painted again inside an isolated group.
+        [
+          'a form painted outside an isolated group and inside one',
+          (n) => [
+            boxed('/Fm Do /Iso Do', { resources: `/XObject << /Fm ${n} 0 R /Iso ${n + 1} 0 R >>` }),
+            boxed(`/A gs ${red}`, { resources: differ }),
+            boxed('/Fm Do', { resources: `/XObject << /Fm ${n} 0 R >>`, extra: isolated }),
+          ],
+          cutBlend,
+        ],
+      ],
+      (ap) => `<< /Type /Annot /Subtype /Square /Rect [0 0 50 50] /AP << /N ${ap} 0 R >> >>`,
+      [25, 25],
+    )
+    // The files kept here: the callout strokes its box, and nothing Inkbar
+    // saved is cut (its groups are /Group << /S /Transparency >>).
+    const kept = (name) =>
+      withPdf(readFileSync(new URL(`./testdata/${name}`, import.meta.url)), (doc) =>
+        Array.from({ length: m._FPDF_GetPageCount(doc) }, (_, page) => takeJson(m._INK_Annots_Page(doc, page)).annots).flat(),
+      )
+    assert.deepEqual(
+      kept('standard-callout.pdf').map((a) => [a.subtype, a.appearanceStroke, a.truncated]),
+      [['FreeText', { color: [0.816, 0, 0], rect: true }, undefined]],
+      'the callout strokes its box',
+    )
+    const saved = kept('saved-annotations.pdf')
+    assert.equal(saved.length, 18)
+    assert.ok(saved.every((a) => a.truncated === undefined), 'an annotation Inkbar saved is cut')
+    assert.deepEqual(saved.find((a) => a.subtype === 'FreeText').appearanceStroke, { color: [0.2, 0.4, 0.6], rect: true })
+    // The same in a free text, which reads its forms for its style too.
+    assert.deepEqual(
+      entriesOf(pdfOf([over(red), over(`/A gs ${red}`), over(`/A gs ${red}`, isolated)], freeText)).map((a) => [a.appearanceBlend, a.truncated]),
+      [
+        [undefined, undefined],
+        [['Difference'], undefined],
+        [['Difference'], true],
+      ],
+      'the states of forms a free text paints',
+    )
+  }
+
   // Costs a file can make the report pay over and over are counted.
   {
     const timed = (label, pdf, limit) => {
@@ -6584,10 +6725,10 @@ function savedIds(doc, encrypted = false) {
         first(8),
         second(8),
         form(`/Fm Do ${text('5 5 Td (A) Tj')} 0 0 10 10 re S`, { resources: `${font} ${states('/A << /ca 0.5 >>')} /XObject << /Fm 9 0 R >>` }),
-        form(paint(), { resources: states('/B << /BM /Darken >>') }),
+        form(named('B'), { resources: states('/B << /BM /Darken >>') }),
       ])
     const plain = [undefined, undefined, { fill: [0.5], stroke: [] }, ['Darken'], true, undefined]
-    const styled = [helvetica([105, 105]), { color: [0] }, { fill: [0.5], stroke: [] }, ['Darken'], true, undefined]
+    const styled = [helvetica([105, 105]), { color: [0], rect: true }, { fill: [0.5], stroke: [] }, ['Darken'], true, undefined]
     assert.deepEqual(entriesOf(sharedBy(square, freeText)).map(all), [plain, styled], 'a stream shared by a square and then a free text')
     assert.deepEqual(entriesOf(sharedBy(freeText, square)).map(all), [styled, plain], 'a stream shared by a free text and then a square')
   }
@@ -7224,10 +7365,10 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
         entries.map((a) => [a.subtype, a.appearanceText, a.appearanceStroke, a.appearanceAlpha, a.appearanceBlend, a.appearanceForms]),
         [
           ['FreeText', helvetica([15, 40]), undefined, undefined, undefined, undefined],
-          ['FreeText', helvetica([128, 38]), { color: [0, 0, 1] }, undefined, undefined, undefined],
-          ['FreeText', helvetica([235, 38]), { color: [1, 0, 0], mixed: true }, undefined, undefined, undefined],
+          ['FreeText', helvetica([128, 38]), { color: [0, 0, 1], rect: true }, undefined, undefined, undefined],
+          ['FreeText', helvetica([235, 38]), { color: [1, 0, 0], rect: true, mixed: true }, undefined, undefined, undefined],
           ['FreeText', { fontSize: 8, color: [0], origin: [30, 90], font: 'Courier' }, undefined, undefined, undefined, undefined],
-          ['FreeText', { fontSize: 12, color: [0], origin: [143, 91], font: 'ABCDEF+Tiny', fontEmbedded: true }, { color: [0.5] }, { fill: [0.75], stroke: [] }, undefined, true],
+          ['FreeText', { fontSize: 12, color: [0], origin: [143, 91], font: 'ABCDEF+Tiny', fontEmbedded: true }, { color: [0.5], rect: true }, { fill: [0.75], stroke: [] }, undefined, true],
           ['FreeText', { fontSize: 10, color: [0], origin: [235, 100], font: 'Tiny0', fontEmbedded: true }, undefined, undefined, undefined, undefined],
           ['FreeText', helvetica([345, 20], 5), undefined, undefined, undefined, undefined],
           ['Square', undefined, undefined, { fill: [0.3], stroke: [] }, ['Darken'], true],
