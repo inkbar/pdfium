@@ -6444,6 +6444,80 @@ function savedIds(doc, encrypted = false) {
     }
   }
 
+  // Costs a file can make the report pay over and over are counted.
+  {
+    const timed = (label, pdf, limit) => {
+      const started = Date.now()
+      const read = entriesOf(pdf, limit)
+      if (process.env.SMOKE_TIMINGS) console.log(`${label}: ${Date.now() - started} ms, heap ${Math.round(m.HEAPU8.length / 1048576)} MB`)
+      return read
+    }
+    const bare = (extra) => `<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] ${extra} >>`
+    const many = 2000
+    const refs = (first) => Array.from({ length: many }, (_, i) => `${first + i} 0 R`).join(' ')
+
+    // A form that inflates past its cap is charged the cap: 64 such tries
+    // spend what the report may decode, and the appearances after them are
+    // cut without another inflate.
+    const overflowing = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Resources << /XObject << /F 4 0 R >> >> /Annots [${refs(5)}] >>`,
+      streamObject('/Type /XObject /Subtype /Form /BBox [0 0 10 10]', ' '.repeat(1024 * 1024 + 1)),
+      ...Array.from({ length: many }, (_, i) => bare(`/AP << /N ${5 + many + i} 0 R >>`)),
+      ...Array.from({ length: many }, () => streamObject('/Type /XObject /Subtype /Form /BBox [0 0 10 10]', '/F Do', true)),
+    ])
+    assert.ok(timed('2,000 appearances that paint a form past the decode cap', overflowing, 1500).every((a) => a.truncated === true), 'a form past the decode cap')
+
+    // /AcroForm's /DA is read once a report, and a /DA past 4,096 bytes
+    // not at all.
+    const longDa = `/Helv 12 Tf ${'0 g '.repeat(1024 * 1024)}`
+    const formDa = onePagePdf('', { catalog: `/AcroForm << /Fields [] /DA 6 0 R /DR << /Font << /Helv 5 0 R >> >> >>`, page: `/Annots [${refs(7)}]` }, [
+      `(${longDa})`,
+      ...Array.from({ length: many }, () => bare('')),
+    ])
+    assert.ok(timed('2,000 annotations under a 4 MB /AcroForm /DA', formDa, 1500).every((a) => a.truncated === true && !a.defaultAppearanceFont), 'a long /AcroForm /DA')
+    const ownDa = onePagePdf('', { catalog: '/AcroForm << /Fields [] /DR << /Font << /Helv 5 0 R >> >> >>', page: '/Annots [6 0 R 7 0 R 8 0 R]' }, [
+      bare(`/DA (/Helv 12 Tf ${'0 g '.repeat(1021)})`),
+      bare(`/DA (/Helv 12 Tf ${'0 g '.repeat(1022)})`),
+      bare(''),
+    ])
+    assert.deepEqual(
+      entriesOf(ownDa).map((a) => [a.defaultAppearanceFont, a.truncated]),
+      [
+        ['Helvetica', undefined],
+        [undefined, true],
+        [undefined, undefined],
+      ],
+      'a /DA of 4,096 bytes and one of 4,100',
+    )
+
+    // A text string is scanned for language escapes 1 MB deep, 64 MB a
+    // report. /Subj is not written, so nothing else counts it.
+    const subject = onePagePdf('', { page: `/Annots [${refs(7)}]` }, [`(${'s'.repeat(4 * 1024 * 1024)})`, ...Array.from({ length: many }, () => bare('/Subj 6 0 R'))])
+    assert.ok(timed('2,000 annotations that share a 4 MB /Subj', subject, 1500).every((a) => a.truncated === true && !a.textEscapes), 'a long /Subj')
+    const escapes = onePagePdf('', { page: '/Annots [6 0 R 7 0 R]' }, [bare(`/Subj (\x1ben\x1b${'s'.repeat(2 * 1024 * 1024)})`), bare(`/Subj (${'s'.repeat(1024 * 1024)})`)])
+    assert.deepEqual(
+      entriesOf(escapes).map((a) => [a.textEscapes, a.truncated]),
+      [
+        [['Subj'], undefined],
+        [undefined, undefined],
+      ],
+      'an escape at the start of a long /Subj, and a /Subj of 1 MB',
+    )
+
+    // Operands are let go before a form is read: 40 nested forms that each
+    // hold a 1 MB array ahead of their Do do not keep 41 arrays at once.
+    const nestedArrays = (n) => [
+      form(`[${'/'.repeat(1000000)}] /X Do`, { resources: `/XObject << /X ${n} 0 R >>` }),
+      ...Array.from({ length: 39 }, (_, i) => form(`[${'/'.repeat(1000000)}] /X Do`, { resources: `/XObject << /X ${n + i + 1} 0 R >>` })),
+      form(text('5 5 Td (A) Tj')),
+    ]
+    const heapBefore = m.HEAPU8.length
+    assert.deepEqual(timed('40 nested forms with a 1 MB array each', pdfOf([nestedArrays], freeText), 5000).map(all), [[helvetica([105, 105]), undefined, undefined, undefined, true, undefined]], 'arrays ahead of Do, 40 deep')
+    assert.ok(m.HEAPU8.length - heapBefore < 400 * 1024 * 1024, `the heap grew by ${Math.round((m.HEAPU8.length - heapBefore) / 1048576)} MB`)
+  }
+
   // A free text whose forms fan out past the report's work gives no text
   // and no stroke, and is cut: 30 forms that each paint the next twice.
   {
