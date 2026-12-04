@@ -69,7 +69,7 @@ The checkout is mounted into the container. `scripts/embedpdf-runtime/build-targ
 
 The binary is single-threaded.
 
-Current size of `inkbar-pdfium.wasm`: 7,115,294 bytes raw, 2,992,738 bytes gzipped at level 9. It exports 117 functions. The budget is 3,256,192 bytes gzipped.
+Current size of `inkbar-pdfium.wasm`: 7,115,790 bytes raw, 2,992,437 bytes gzipped at level 9. It exports 117 functions. The budget is 3,256,192 bytes gzipped.
 
 ## The redaction check
 
