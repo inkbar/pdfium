@@ -126,6 +126,13 @@ void AppendNameFor(std::string* out,
 // kMaxFormLevel (cpdf_streamcontentparser.cpp), counted the same way, the
 // appearance being level 0. PDFium leaves a form past it empty.
 constexpr int kMaxFormDepth = 40;
+// The height of a form that paints forms past that depth wherever it is
+// painted, as one that paints itself does.
+constexpr int kTooDeep = kMaxFormDepth + 1;
+// The work of one inline image stepped over, beside a unit for each 64
+// bytes of it: PDFium's reader builds the image's dictionary and copies its
+// data.
+constexpr size_t kInlineImageWork = 16;
 // The most graphics states q may hold saved at once over the whole walk of
 // one appearance, the forms it paints included; a real appearance nests a
 // handful. Past it the walk stops and gives no style.
@@ -209,11 +216,14 @@ struct StateFacts {
   bool paints_form = false;
 };
 
-// What one report keeps of an appearance stream, read once: the style and
+// What one report keeps of an appearance stream: the style and
 // stroke of a free text's, and the graphics states of any annotation's.
 struct Appearance {
   RetainPtr<const CPDF_Stream> stream;
   bool style_read = false;
+  // The style walk ended before the end of the appearance, or left a form
+  // out: what it gives may not be all there is.
+  bool style_cut = false;
   std::optional<TextStyle> text;
   StrokeFacts stroke;
   std::optional<StateFacts> states;
@@ -251,7 +261,9 @@ RetainPtr<const CPDF_Dictionary> PageResources(const CPDF_Dictionary* page) {
 
 // A colour as PDFium's content parser holds it: the number of components of
 // its space (0 when the space is not a gray, RGB or CMYK one, or cannot be
-// told) and their values (empty when they cannot be given).
+// told) and the values it paints with (empty when they cannot be given).
+// cs and CS change the space and leave the values: PDFium paints in the
+// colour it had until an operator sets one.
 struct ColorModel {
   size_t components = 1;
   std::vector<float> values = {0.0f};
@@ -335,8 +347,27 @@ bool HasFontFile(const CPDF_Dictionary* font) {
   return false;
 }
 
-// Whether a CalGray or CalRGB dictionary has the white point PDFium needs
-// to load the space (GetWhitePoint() in cpdf_colorspace.cpp).
+// Whether PDFium loads the font dictionary |font| (CPDF_Font::Create()),
+// told from the dictionary alone. A Type 1, TrueType or Type 3 font always
+// loads, and any other /Subtype but Type0 is read as Type 1. A Type 0 font
+// (CPDF_CIDFont::Load()) fails without exactly one descendant that is a
+// dictionary, and without an /Encoding that is a name or a stream. Nothing
+// later in a load fails it.
+bool FontLoads(const CPDF_Dictionary* font) {
+  if (font->GetByteStringFor("Subtype") != "Type0") {
+    return true;
+  }
+  RetainPtr<const CPDF_Array> descendants =
+      font->GetArrayFor("DescendantFonts");
+  if (!descendants || descendants->size() != 1 || !descendants->GetDictAt(0)) {
+    return false;
+  }
+  RetainPtr<const CPDF_Object> encoding = font->GetDirectObjectFor("Encoding");
+  return encoding && (encoding->IsName() || encoding->IsStream());
+}
+
+// Whether a CalGray, CalRGB or Lab dictionary has the white point PDFium
+// needs to load the space (GetWhitePoint() in cpdf_colorspace.cpp).
 bool HasWhitePoint(const CPDF_Array* space) {
   RetainPtr<const CPDF_Dictionary> dict = space->GetDictAt(1);
   RetainPtr<const CPDF_Array> white =
@@ -473,7 +504,8 @@ class PathModel {
 //
 // The walk takes its work from |*work|, and stops once that is spent, a
 // stream cannot be read within the caps or kMaxSavedStates states are
-// saved. A stopped walk gives no style and no stroke.
+// saved. A stopped walk gives no style and no stroke, and style_cut() says
+// so, as it does when a form deeper than PDFium draws was left out.
 class AppearanceReader {
  public:
   AppearanceReader(CPDF_Document* doc,
@@ -495,7 +527,8 @@ class AppearanceReader {
     ReadStates(resources);
     const bool needs_content = NeedsContent(resources);
     if (with_style_ || needs_content) {
-      ReadForm(stream, nullptr, StyleState(), 0);
+      int height = 0;
+      ReadForm(stream, nullptr, StyleState(), 0, &height);
     }
     if (stopped_) {
       text_.reset();
@@ -507,6 +540,9 @@ class AppearanceReader {
     }
   }
 
+  // Whether the walk stopped before the end of the appearance or left out
+  // a form deeper than PDFium draws.
+  bool style_cut() const { return stopped_ || deep_skipped_; }
   const std::optional<TextStyle>& text() const { return text_; }
   const StrokeFacts& stroke() const { return stroke_; }
   const StateFacts& states() const { return states_; }
@@ -595,7 +631,8 @@ class AppearanceReader {
     if (!resources || resources == page_resources_) {
       return;
     }
-    RetainPtr<const CPDF_Dictionary> states = resources->GetDictFor("ExtGState");
+    RetainPtr<const CPDF_Dictionary> states =
+        resources->GetDictFor("ExtGState");
     if (!states || !state_lists_read_.insert(states.Get()).second) {
       return;
     }
@@ -705,16 +742,22 @@ class AppearanceReader {
       states_.cut = true;
       return false;
     }
-    return true;
+    return Work(kInlineImageWork + (parser->GetPos() - start) / 64);
   }
 
   // The colour space an inline image names in the resources, for PDFium's
-  // reader to count components with: the object itself when it is a name,
-  // which loads nothing, and nullptr when the resources lack it, as PDFium
-  // finds. For an array or anything else PDFium would load the space; a
-  // device name with the count that load gives stands in where the count
-  // is plain (3 for CalRGB, Lab, and whatever fails to load; 1 for a
-  // CalGray that loads). Any other space clears |*exact|.
+  // reader to size the data with. PDFium takes one bit and one component
+  // when the resources lack the name, and that is what nullptr gives. For
+  // anything the resources hold it takes the image's own bits, and the
+  // components of the space when it loads or three when it does not. A name
+  // is returned as it is, which loads nothing. For the rest PDFium would
+  // load the space, so a device name with the same count stands in where
+  // the count is plain: three for a space that cannot load (an object that
+  // is no array, an empty array, an array of one entry that is no name, a
+  // family PDFium does not know), for CalRGB and for Lab, and for a CalGray
+  // one when it loads and three when it does not. Any other space clears
+  // |*exact|. Families are told as CPDF_ColorSpace::AllocateColorSpace()
+  // tells them, by their first four bytes.
   RetainPtr<const CPDF_Object> InlineColorSpace(
       const CPDF_Dictionary* resources,
       const ByteString& name,
@@ -728,50 +771,67 @@ class AppearanceReader {
       return space;
     }
     const char* stand_in = "DeviceRGB";
-    if (const CPDF_Array* array = space->AsArray()) {
-      const ByteString family = array->GetByteStringAt(0);
-      if (array->size() < 2) {
-        // PDFium reads [/Name] as the name, and nothing from [].
-        RetainPtr<const CPDF_Object> only = array->GetDirectObjectAt(0);
-        if (only && !only->IsName()) {
-          *exact = false;
-          return nullptr;
-        }
+    const CPDF_Array* array = space->AsArray();
+    if (array && array->size() == 1) {
+      // PDFium reads [x] as x.
+      RetainPtr<const CPDF_Object> only = array->GetDirectObjectAt(0);
+      if (only && only->IsName()) {
         return only;
       }
-      if (family == "CalGray") {
-        stand_in = HasWhitePoint(array) ? "DeviceGray" : "DeviceRGB";
-      } else if (family != "CalRGB" && family != "Lab") {
+      if (only && only->IsArray()) {
         *exact = false;
         return nullptr;
+      }
+    } else if (array && array->size() > 1) {
+      RetainPtr<const CPDF_Object> family = array->GetDirectObjectAt(0);
+      switch (family ? family->GetString().AsStringView().GetID() : 0) {
+        case FXBSTR_ID('C', 'a', 'l', 'G'):
+          if (HasWhitePoint(array)) {
+            stand_in = "DeviceGray";
+          }
+          break;
+        case FXBSTR_ID('C', 'a', 'l', 'R'):
+        case FXBSTR_ID('L', 'a', 'b', 0):
+          break;
+        case FXBSTR_ID('I', 'C', 'C', 'B'):
+        case FXBSTR_ID('I', 'n', 'd', 'e'):
+        case FXBSTR_ID('I', 0, 0, 0):
+        case FXBSTR_ID('S', 'e', 'p', 'a'):
+        case FXBSTR_ID('D', 'e', 'v', 'i'):
+        case FXBSTR_ID('P', 'a', 't', 't'):
+          *exact = false;
+          return nullptr;
+        default:
+          break;
       }
     }
     return doc_->New<CPDF_Name>(stand_in);
   }
 
   // Reads one form with |state| as it stands where it is painted, the
-  // appearance being depth 0. Do does not come here for a form deeper than
-  // kMaxFormDepth. A form that paints itself is not read again.
+  // appearance being depth 0, and sets |*height| to how many forms deep its
+  // content paints (kTooDeep when that is past what PDFium draws at any
+  // depth). Do does not come here for a form deeper than kMaxFormDepth. A
+  // form that paints itself is entered again, as PDFium enters it, until
+  // that depth.
   void ReadForm(const CPDF_Stream* stream,
                 const CPDF_Dictionary* parent_resources,
                 const StyleState& state,
-                int depth) {
+                int depth,
+                int* height) {
     if (stopped_ || depth > kMaxFormDepth) {
       return;
     }
-    if (!chain_.insert(stream).second) {
-      return;
-    }
     if (Work(kFormWork)) {
-      ReadContent(stream, parent_resources, state, depth);
+      ReadContent(stream, parent_resources, state, depth, height);
     }
-    chain_.erase(stream);
   }
 
   void ReadContent(const CPDF_Stream* stream,
                    const CPDF_Dictionary* parent_resources,
                    const StyleState& painted_with,
-                   int depth) {
+                   int depth,
+                   int* height) {
     RetainPtr<const CPDF_Dictionary> dict = stream->GetDict();
     RetainPtr<const CPDF_Dictionary> own = dict->GetDictFor("Resources");
     const CPDF_Dictionary* resources = CPDF_Form::ChooseResourcesDict(
@@ -844,10 +904,18 @@ class AppearanceReader {
       return values;
     };
     // sc, scn, SC and SCN with |count| operands for numbers: PDFium leaves
-    // the colour as it is when the space has more components, and else
-    // draws with the first of them.
+    // the colour as it is when there are none or the space has more
+    // components, and else draws with the first of them.
     const auto set_color = [&last_numbers](ColorModel* color, size_t count) {
-      if (color->components == 0 || color->components > count) {
+      if (count == 0) {
+        return;
+      }
+      if (color->components == 0) {
+        // A colour in a space that cannot be given.
+        color->values.clear();
+        return;
+      }
+      if (color->components > count) {
         return;
       }
       color->values = last_numbers(count);
@@ -932,28 +1000,49 @@ class AppearanceReader {
                      : nullptr;
         if (IsForm(form) && depth == kMaxFormDepth) {
           // PDFium leaves a form this deep empty. Another reader may draw
-          // it, so the graphics states are cut.
+          // it, so the facts are cut.
           states_.cut = true;
+          deep_skipped_ = true;
+          *height = kTooDeep;
         } else if (IsForm(form)) {
           if (depth == 0) {
             states_.paints_form = true;
           }
           RetainPtr<const CPDF_Dictionary> form_own =
               form->GetDict()->GetDictFor("Resources");
-          // For the graphics states alone a form is entered once for the
-          // resources it draws with: its own, or without any those of
-          // each stream that paints it.
-          if (with_style_ ||
-              entered_.insert({form.Get(), form_own ? nullptr : resources})
-                  .second) {
-            const CPDF_Dictionary* form_resources =
-                CPDF_Form::ChooseResourcesDict(form_own.Get(), resources,
-                                               page_resources_);
+          const CPDF_Dictionary* form_resources =
+              CPDF_Form::ChooseResourcesDict(form_own.Get(), resources,
+                                             page_resources_);
+          int below = 0;
+          if (with_style_) {
             ReadStates(form_resources);
-            if (with_style_ || NeedsContent(form_resources)) {
-              ReadForm(form.Get(), resources, state, depth + 1);
+            ReadForm(form.Get(), resources, state, depth + 1, &below);
+          } else {
+            // For the graphics states alone a form is entered once for the
+            // resources it draws with: its own, or without any those of
+            // each stream that paints it. Its height says whether PDFium
+            // would draw all of it where it is painted again.
+            const auto [entry, fresh] = entered_.insert(
+                {{form.Get(), form_own ? nullptr : resources}, kEntering});
+            if (fresh) {
+              ReadStates(form_resources);
+              if (NeedsContent(form_resources)) {
+                ReadForm(form.Get(), resources, state, depth + 1, &below);
+              }
+              entry->second = below;
+            } else if (entry->second == kEntering) {
+              // It paints itself: PDFium enters it again until its limit
+              // and leaves the next one empty.
+              states_.cut = true;
+              below = kTooDeep;
+            } else {
+              below = entry->second;
+              if (depth + 1 + below > kMaxFormDepth) {
+                states_.cut = true;
+              }
             }
           }
+          *height = std::max(*height, std::min(below + 1, kTooDeep));
           if (stopped_) {
             return;
           }
@@ -1021,10 +1110,13 @@ class AppearanceReader {
         }
       } else if (op == "Tf") {
         state.font_size = number(0);
-        SetFont(resources, StringOf(count >= 2 ? &operands[count - 2] : nullptr),
-                &state);
+        SetFont(resources,
+                StringOf(count >= 2 ? &operands[count - 2] : nullptr),
+                /*from_state=*/false, &state);
       } else if (op == "J") {
-        state.round_cap = number(0) == 1.0f;
+        // PDFium takes the whole part of the number.
+        const float cap = number(0);
+        state.round_cap = cap >= 1.0f && cap < 2.0f;
       } else if (op == "g" || op == "G") {
         ColorModel* color = op == "g" ? &state.fill : &state.stroke;
         *color = {1, last_numbers(1)};
@@ -1118,17 +1210,27 @@ class AppearanceReader {
   }
 
   // Tf and the /Font of a graphics state: the font resource |name|, looked
-  // up as PDFium's FindFont() looks it up. PDFium sets a stock font when
-  // the resources lack the name, so a font is set either way.
+  // up as PDFium's FindFont() looks it up. When the resources hold no
+  // dictionary under the name PDFium sets its stock font, so a font is set
+  // and none can be named. When they hold one PDFium does not load (see
+  // FontLoads()), Tf keeps the font there was, or none, and a graphics
+  // state leaves none, so no text shows after it.
   void SetFont(const CPDF_Dictionary* resources,
                const ByteString& name,
+               bool from_state,
                StyleState* state) {
     RetainPtr<const CPDF_Dictionary> fonts = CPDF_Form::ChooseResourcesOfType(
         resources, page_resources_, "Font");
-    state->has_font = true;
-    state->font =
+    RetainPtr<const CPDF_Dictionary> font =
         fonts ? ToDictionary(fonts->GetDirectObjectFor(name.AsStringView()))
               : nullptr;
+    if (!font || FontLoads(font.Get())) {
+      state->has_font = true;
+      state->font = std::move(font);
+    } else if (from_state) {
+      state->has_font = false;
+      state->font = nullptr;
+    }
   }
 
   // What gs takes from the graphics state dictionary |entry| that the style
@@ -1139,7 +1241,7 @@ class AppearanceReader {
     if (RetainPtr<const CPDF_Array> font =
             ToArray(entry->GetDirectObjectFor("Font"))) {
       state->font_size = font->GetFloatAt(1);
-      SetFont(resources, font->GetByteStringAt(0), state);
+      SetFont(resources, font->GetByteStringAt(0), /*from_state=*/true, state);
     }
     if (RetainPtr<const CPDF_Object> cap = entry->GetDirectObjectFor("LC")) {
       state->round_cap = cap->GetInteger() == 1;
@@ -1211,13 +1313,16 @@ class AppearanceReader {
     }
   }
 
-  // cs and CS: the colour space |name| and its initial colour, found as
-  // PDFium's FindColorSpace() finds it: Pattern, the three device names
-  // (through /DefaultGray, /DefaultRGB or /DefaultCMYK when the resources
-  // have one), else the resources' entry. A device, calibrated or ICC
-  // based gray, RGB or CMYK space takes components. Any other leaves the
-  // colour unknown. PDFium keeps the colour it had when the resources lack
-  // the name or the entry is no colour space it loads, and so does this.
+  // cs and CS: the colour space |name|, found as PDFium's FindColorSpace()
+  // finds it: Pattern, the three device names (through /DefaultGray,
+  // /DefaultRGB or /DefaultCMYK when the resources have one), else the
+  // resources' entry, its family told by its first four bytes as
+  // CPDF_ColorSpace::AllocateColorSpace() tells it. A device, calibrated or
+  // ICC based gray, RGB or CMYK space takes components. Any other that
+  // PDFium may load takes none, so a colour set in it cannot be given.
+  // PDFium keeps the space it had when the resources lack the name or the
+  // entry is no colour space it loads, and so does this. The values stay:
+  // PDFium paints in the colour it had until an operator sets one.
   void SetSpace(const CPDF_Dictionary* resources,
                 const ByteString& name,
                 ColorModel* color) {
@@ -1231,7 +1336,7 @@ class AppearanceReader {
     RetainPtr<const CPDF_Object> space;
     size_t device = 0;
     if (name == "Pattern") {
-      *color = {0, {}};
+      color->components = 0;
       return;
     }
     if (name == "DeviceGray") {
@@ -1249,11 +1354,11 @@ class AppearanceReader {
         return;
       }
     }
-    // -1 keeps the colour, 0 leaves it unknown.
+    // -1 keeps the space, 0 leaves its colours unknown.
     int components = static_cast<int>(device);
     if (space) {
       components = -1;
-      // PDFium reads [/Name] as the name; a few levels cover any real file.
+      // PDFium reads [x] as x; a few levels cover any real file.
       for (int level = 0; level < 8 && space; ++level) {
         const CPDF_Array* array = space->AsArray();
         if (!array || array->size() != 1) {
@@ -1276,25 +1381,47 @@ class AppearanceReader {
           components = 0;
         }
       } else if (const CPDF_Array* array = space->AsArray()) {
-        const ByteString family = array->GetByteStringAt(0);
+        RetainPtr<const CPDF_Object> family = array->GetDirectObjectAt(0);
         if (array->size() < 2) {
-          // Nested past the levels read: unknown.
+          // Nested past the levels read: unknown. An empty array is no
+          // space.
           components = array->IsEmpty() ? -1 : 0;
-        } else if (family == "CalGray" || family == "CalRGB") {
-          if (HasWhitePoint(array)) {
-            components = family == "CalGray" ? 1 : 3;
+        } else {
+          switch (family ? family->GetString().AsStringView().GetID() : 0) {
+            case FXBSTR_ID('C', 'a', 'l', 'G'):
+              if (HasWhitePoint(array)) {
+                components = 1;
+              }
+              break;
+            case FXBSTR_ID('C', 'a', 'l', 'R'):
+              if (HasWhitePoint(array)) {
+                components = 3;
+              }
+              break;
+            case FXBSTR_ID('L', 'a', 'b', 0):
+              if (HasWhitePoint(array)) {
+                components = 0;
+              }
+              break;
+            case FXBSTR_ID('I', 'C', 'C', 'B'): {
+              RetainPtr<const CPDF_Stream> profile = array->GetStreamAt(1);
+              const int n =
+                  profile ? profile->GetDict()->GetIntegerFor("N") : 0;
+              if (n == 1 || n == 3 || n == 4) {
+                components = n;
+              }
+              break;
+            }
+            case FXBSTR_ID('I', 'n', 'd', 'e'):
+            case FXBSTR_ID('I', 0, 0, 0):
+            case FXBSTR_ID('S', 'e', 'p', 'a'):
+            case FXBSTR_ID('D', 'e', 'v', 'i'):
+            case FXBSTR_ID('P', 'a', 't', 't'):
+              components = 0;
+              break;
+            default:
+              break;
           }
-        } else if (family == "ICCBased") {
-          RetainPtr<const CPDF_Stream> profile =
-              ToStream(array->GetDirectObjectAt(1));
-          const int n = profile ? profile->GetDict()->GetIntegerFor("N") : 0;
-          if (n == 1 || n == 3 || n == 4) {
-            components = n;
-          }
-        } else if (family == "Lab" || family == "Indexed" || family == "I" ||
-                   family == "Separation" || family == "DeviceN" ||
-                   family == "Pattern") {
-          components = 0;
         }
       }
     }
@@ -1302,11 +1429,6 @@ class AppearanceReader {
       return;
     }
     color->components = static_cast<size_t>(components);
-    // The initial colour: black, which is 1 in K for CMYK.
-    color->values.assign(color->components, 0.0f);
-    if (color->components == 4) {
-      color->values[3] = 1.0f;
-    }
   }
 
   CPDF_Document* const doc_;
@@ -1319,15 +1441,17 @@ class AppearanceReader {
   // The work or the saved states ran out, or a stream or an inline image
   // could not be read: no style is given.
   bool stopped_ = false;
-  // The forms being read, outermost first, so a form that paints itself
-  // stops.
-  std::set<const CPDF_Stream*> chain_;
+  // A form deeper than PDFium draws was left out.
+  bool deep_skipped_ = false;
   // The /ExtGState dictionaries read whole, and the entries gs named.
   std::set<const CPDF_Dictionary*> state_lists_read_;
   std::set<const CPDF_Dictionary*> named_read_;
   // Without |with_style_|, the forms entered, each with the resources it
-  // was painted with when it has none of its own.
-  std::set<std::pair<const CPDF_Stream*, const CPDF_Dictionary*>> entered_;
+  // was painted with when it has none of its own, and its height once it
+  // is read (kEntering until then).
+  static constexpr int kEntering = -1;
+  std::map<std::pair<const CPDF_Stream*, const CPDF_Dictionary*>, int>
+      entered_;
   std::optional<TextStyle> text_;
   StrokeFacts stroke_;
   StateFacts states_;
@@ -1362,6 +1486,7 @@ const Appearance* AppearanceStyle(Context* context,
                             /*with_style=*/true);
     reader.Read(appearance->stream.Get());
     appearance->style_read = true;
+    appearance->style_cut = reader.style_cut();
     appearance->text = reader.text();
     appearance->stroke = reader.stroke();
     if (!appearance->states.has_value()) {
@@ -1467,6 +1592,9 @@ void AppendAppearanceStyle(std::string* out,
   const Appearance* appearance = AppearanceStyle(context, annot);
   if (!appearance) {
     return;
+  }
+  if (appearance->style_cut) {
+    *cut = true;
   }
   if (appearance->text.has_value()) {
     const TextStyle& style = appearance->text.value();
