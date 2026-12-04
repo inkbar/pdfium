@@ -997,6 +997,8 @@ class AppearanceReader {
     std::optional<DataVector<uint8_t>> decoded = inkbar::report::DecodeWhole(
         stream, std::min(kMaxAppearanceBytes, *decode_));
     if (!decoded.has_value()) {
+      // A stream that does not decode within the cap cost as much to try.
+      *decode_ -= std::min(*decode_, kMaxAppearanceBytes);
       stopped_ = true;
       return;
     }
