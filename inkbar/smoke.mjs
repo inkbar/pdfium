@@ -7601,6 +7601,305 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   })
 }
 
+// Report text read within bounds: a link's /JS, an outline's titles, a
+// form's names, options and export values, and the bytes a links or outline
+// report writes.
+{
+  const MB = 1024 * 1024
+  // A text string of |bytes| bytes of language escapes after its byte order
+  // mark: it decodes to nothing.
+  const escapes = (bytes) => `<feff${'001b'.repeat(bytes / 2)}>`
+  const letters = (count) => `(${'a'.repeat(count)})`
+  const refs = (first, count) => Array.from({ length: count }, (_, i) => `${first + i} 0 R`).join(' ')
+  // A catalog, a page tree and a page; objects follow from 4.
+  const head = (page = '', catalog = '') => [
+    `<< /Type /Catalog /Pages 2 0 R ${catalog} >>`,
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] ${page} >>`,
+  ]
+  const links = (mod, doc) => mod._INK_Links_Page(doc, 0)
+  const outline = (mod, doc) => mod._INK_Outline(doc)
+  const form = (mod, doc) => mod._INK_Form(doc)
+  const check = (label, text, took, within, grew) => {
+    if (process.env.SMOKE_TIMINGS) console.log(`${label}: ${took} ms${grew === undefined ? '' : `, heap grew ${Math.round(grew / MB)} MB`}, ${text.length} bytes`)
+    assert.ok(took < within, `${label} took ${took} ms`)
+    assert.ok(Buffer.byteLength(text) <= 16 * MB, `${label} wrote ${text.length} bytes`)
+    return JSON.parse(text)
+  }
+  // The report |call| gives of |pdf|, checked to return within |within| ms
+  // and to write no more than a report may.
+  const timed = (label, pdf, call, within = 2000) =>
+    withPdf(pdf, (doc) => {
+      const started = Date.now()
+      const ptr = call(m, doc)
+      const took = Date.now() - started
+      const text = cString(ptr)
+      m._INK_Json_Free(ptr)
+      return check(label, text, took, within)
+    })
+  // The same in a module of its own, whose heap may grow by |most| MB.
+  const held = async (label, pdf, call, most, within = 2000) => {
+    const [text, took, grew] = await withFreshModule(pdf, [], (fresh, doc) => {
+      const before = fresh.HEAPU8.length
+      const started = Date.now()
+      const ptr = call(fresh, doc)
+      const spent = Date.now() - started
+      const json = cString(ptr, fresh)
+      fresh._INK_Json_Free(ptr)
+      return [json, spent, fresh.HEAPU8.length - before]
+    })
+    assert.ok(grew <= most * MB, `${label} grew the heap by ${Math.round(grew / MB)} MB`)
+    return check(label, text, took, within, grew)
+  }
+  const link = (js) => `<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /JavaScript /JS ${js} >> >>`
+  // |count| links whose /JS is the object |shared|, object 4.
+  const linksSharing = (shared, count) => buildPdf([...head(`/Annots [${refs(5, count)}]`), shared, ...Array.from({ length: count }, () => link('4 0 R'))])
+
+  // A link's /JS as a string, a stream and a stream through two filters:
+  // the same source, whole.
+  {
+    const source = "app.alert('é')".replace('é', '\xe9')
+    const page = timed(
+      'three ordinary scripts',
+      buildPdf([
+        ...head('/Annots [4 0 R 5 0 R 6 0 R]'),
+        link(`(${source.replace(/[()\\]/g, '\\$&')})`),
+        link('7 0 R'),
+        link('8 0 R'),
+        streamObject('', source),
+        streamObject('/Filter [/ASCIIHexDecode /FlateDecode]', `${deflateSync(Buffer.from(source, 'latin1')).toString('hex')}>`, true),
+      ]),
+      links,
+    )
+    assert.deepEqual(
+      page.links.map((entry) => entry.action),
+      Array.from({ length: 3 }, () => ({ s: 'JavaScript', js: "app.alert('é')" })),
+    )
+    assert.equal('truncated' in page, false, 'a page within the bounds says nothing of them')
+  }
+  // 4,096 bytes of source are written whole, from a string and from a
+  // stream; one more is cut and says so.
+  for (const [count, cut] of [
+    [4096, false],
+    [4097, true],
+  ]) {
+    const page = timed(`scripts of ${count} bytes`, buildPdf([...head('/Annots [4 0 R 5 0 R]'), link(letters(count)), link('6 0 R'), streamObject('', 'a'.repeat(count))]), links)
+    for (const entry of page.links) assert.deepEqual(entry.action, { s: 'JavaScript', js: 'a'.repeat(4096), ...(cut ? { scriptTruncated: true } : {}) }, `${count} bytes`)
+  }
+  {
+    // 2,000 links share one string of 4 MB: each reads its start alone. The
+    // page's scripts write 1 MB between them, the first 256 links' 4,096
+    // bytes, and the rest are empty.
+    const page = timed('2,000 links sharing a 4 MB script', linksSharing(letters(4 * MB), 2000), links)
+    assert.equal(page.links.length, 2000)
+    assert.deepEqual(
+      [0, 255, 256, 1999].map((i) => [page.links[i].action.js.length, page.links[i].action.scriptTruncated]),
+      [
+        [4096, true],
+        [4096, true],
+        [0, true],
+        [0, true],
+      ],
+    )
+    // A string of language escapes gives no text, and is still cut: more
+    // of it was left unread.
+    const empty = timed('2,000 links sharing 4 MB of language escapes', linksSharing(escapes(4 * MB), 2000), links)
+    assert.equal(empty.links.length, 2000)
+    assert.ok(empty.links.every((entry) => entry.action.js === '' && entry.action.scriptTruncated === true))
+    assert.equal('truncated' in empty, false)
+  }
+  {
+    // A stream that inflates to 128 MB is inflated once, to its first
+    // 16 MB.
+    const bomb = streamObject('/Filter /FlateDecode', repeatedDeflate(Buffer.alloc(16 * MB, 'a'), 8), true)
+    const page = await held('20 links sharing a stream of 128 MB', linksSharing(bomb, 20), links, 160)
+    assert.ok(page.links.every((entry) => entry.action.js === 'a'.repeat(4096) && entry.action.scriptTruncated === true))
+    // Filters that could give more than the cap from the bytes stored are
+    // not run: the source is empty and cut.
+    const chain = streamObject('/Filter [/ASCIIHexDecode /FlateDecode]', `${deflateSync(Buffer.alloc(16 * MB, 'a')).toString('hex')}>`, true)
+    const chained = timed('2,000 links sharing a stream of two filters', linksSharing(chain, 2000), links)
+    assert.equal(chained.links.length, 2000)
+    assert.ok(chained.links.every((entry) => entry.action.js === '' && entry.action.scriptTruncated === true))
+  }
+  {
+    // A page's lists end at the annotation the report's 16 MB cannot take,
+    // both at the same one, and the report says "truncated".
+    const repeated = await held(
+      '200,000 uses of one link',
+      buildPdf([...head(`/Annots [${'4 0 R '.repeat(200000)}]`), '<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI (http://example.com/) >> >>']),
+      links,
+      96,
+    )
+    assert.equal(repeated.truncated, true)
+    assert.ok(repeated.annots.length === repeated.links.length && repeated.links.length > 50000 && repeated.links.length < 200000, `${repeated.links.length} links`)
+    assert.equal(repeated.links.at(-1).index, repeated.links.length - 1)
+    const address = await held(
+      '200 links sharing an address of 1 MB',
+      buildPdf([...head(`/Annots [${refs(5, 200)}]`), letters(MB), ...Array.from({ length: 200 }, () => '<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI 4 0 R >> >>')]),
+      links,
+      96,
+    )
+    assert.deepEqual([address.truncated, address.annots.length, address.links.length, address.links[6].action.uriHex.length], [true, 7, 7, 2 * MB])
+    // Reading /QuadPoints is charged a byte a number: 20 uses of 800,000
+    // numbers fit.
+    const quads = await held(
+      '300 annotations sharing 800,000 quad numbers',
+      buildPdf([...head(`/Annots [${'4 0 R '.repeat(300)}]`), `<< /Type /Annot /Subtype /Square /Rect [0 0 9 9] /QuadPoints [${'1 '.repeat(800000)}] >>`]),
+      links,
+      96,
+    )
+    assert.deepEqual([quads.truncated, quads.annots.length, quads.links.length, quads.annots[19].quadsOk], [true, 20, 0, true])
+  }
+
+  // |count| outline items, objects 6 on, each with |entries|; object 5 is
+  // |shared|.
+  const outlinePdf = (count, entries, shared = '(x)') =>
+    buildPdf([
+      ...head('', '/Outlines 4 0 R'),
+      `<< /Type /Outlines /First 6 0 R /Last ${5 + count} 0 R /Count ${count} >>`,
+      shared,
+      ...Array.from({ length: count }, (_, i) => `<< ${entries} /Parent 4 0 R${i + 1 < count ? ` /Next ${7 + i} 0 R` : ''} >>`),
+    ])
+  // A title of 1 MB is written whole; one byte more is cut, and the
+  // outline says "truncated".
+  for (const [count, cut] of [
+    [MB, false],
+    [MB + 1, true],
+  ]) {
+    const { items, truncated } = timed(`a title of ${count} bytes`, outlinePdf(1, '/Title 5 0 R', letters(count)), outline)
+    assert.deepEqual([items.length, items[0].title === 'a'.repeat(MB), truncated], [1, true, cut], `${count} bytes`)
+  }
+  {
+    // 20,000 short items are all there.
+    const many = timed('20,000 outline items', outlinePdf(20000, '/Title (Chapter) /Dest [3 0 R /Fit]'), outline)
+    assert.deepEqual([many.items.length, many.truncated, many.items[19999].title, many.items[19999].dest.page], [20000, false, 'Chapter', 0])
+    // Items that share a long title end where the report's 16 MB do.
+    const shared = await held('300 items sharing a title of 1 MB', outlinePdf(300, '/Title 5 0 R', letters(MB)), outline, 96)
+    assert.deepEqual([shared.items.length, shared.truncated, shared.items[14].title.length], [15, true, MB])
+    // A title of language escapes writes nothing and is charged a quarter
+    // of the 2 MB read of it.
+    const empty = timed('2,000 items sharing a title of 4 MB of language escapes', outlinePdf(2000, '/Title 5 0 R', escapes(4 * MB)), outline)
+    assert.deepEqual([empty.items.length, empty.truncated, empty.items[0].title], [31, true, ''])
+    // A stream is read as a /JS stream is: its first 16 MB, of which 1 MB
+    // is written.
+    const bomb = streamObject('/Filter /FlateDecode', repeatedDeflate(Buffer.alloc(16 * MB, 'a'), 8), true)
+    const stream = await held('a title that is a stream of 128 MB', outlinePdf(1, '/Title 5 0 R', bomb), outline, 160)
+    assert.deepEqual([stream.items.length, stream.truncated, stream.items[0].title === 'a'.repeat(MB)], [1, true, true])
+    const named = await held('300 items sharing a destination name of 1 MB', outlinePdf(300, '/Title (t) /Dest 5 0 R', letters(MB)), outline, 96)
+    assert.deepEqual([named.items.length, named.truncated, named.items[6].dest.nameHex.length], [7, true, 2 * MB])
+    const scripts = timed('2,000 items sharing a 4 MB script', outlinePdf(2000, '/Title (t) /A << /S /JavaScript /JS 5 0 R >>', letters(4 * MB)), outline)
+    assert.equal(scripts.items.length, 2000)
+    assert.ok(scripts.items.every((item) => item.action.js.length === 4096 && item.action.scriptTruncated === true))
+  }
+
+  const widget = '/Type /Annot /Subtype /Widget /Rect [0 0 9 9] /P 3 0 R'
+  // |count| fields, objects 6 on, each what |field| gives for its index;
+  // object 5 is |shared|.
+  const formPdf = (count, field, shared = '(x)', acroForm = '') =>
+    buildPdf([...head(`/Annots [${refs(6, count)}]`, '/AcroForm 4 0 R'), `<< /Fields [${refs(6, count)}] ${acroForm} >>`, shared, ...Array.from({ length: count }, (_, i) => field(i))])
+  // An option of 1 MB is written whole, value and label; one byte more is
+  // cut, and the field says "truncated".
+  for (const [count, cut] of [
+    [MB, false],
+    [MB + 1, true],
+  ]) {
+    const { fields, truncated } = timed(`an option of ${count} bytes`, formPdf(1, () => `<< ${widget} /FT /Ch /T (c) /Opt [5 0 R [(v) 5 0 R]] >>`, letters(count)), form)
+    assert.deepEqual(
+      [fields[0].options[0].exportValue === 'a'.repeat(MB), fields[0].options[0].displayValue === 'a'.repeat(MB), fields[0].options[1].exportValue, fields[0].options[1].displayValue === 'a'.repeat(MB)],
+      [true, true, 'v', true],
+      `${count} bytes`,
+    )
+    assert.deepEqual([fields[0].truncated === true, truncated], [cut, cut], `${count} bytes`)
+  }
+  {
+    // Options, values, tooltips and export values that share a string of
+    // language escapes are each charged for the 2 MB read, so the report
+    // ends after a few fields.
+    const shared = escapes(4 * MB)
+    for (const [label, field] of [
+      ['options', (i) => `<< ${widget} /FT /Ch /T (f${i}) /Opt [5 0 R [5 0 R 5 0 R]] >>`],
+      ['values', (i) => `<< ${widget} /FT /Tx /T (f${i}) /V 5 0 R /DV 5 0 R /TU 5 0 R >>`],
+      ['export values', (i) => `<< ${widget} /FT /Btn /T (f${i}) /Opt [5 0 R] /AS /Off /AP << /N << /0 << >> >> >> >>`],
+    ]) {
+      const report = timed(`1,000 fields sharing ${label} of 4 MB of language escapes`, formPdf(1000, field, shared), form)
+      assert.deepEqual([report.truncated, report.tooLarge, report.fields.length > 0 && report.fields.length < 40], [true, false, true], label)
+    }
+    const radio = timed(
+      '1,000 buttons of one field sharing an export value',
+      buildPdf([
+        ...head(`/Annots [${refs(7, 1000)}]`, '/AcroForm 4 0 R'),
+        '<< /Fields [6 0 R] >>',
+        shared,
+        `<< /FT /Btn /Ff 32768 /T (r) /Opt [${'5 0 R '.repeat(1000)}] /Kids [${refs(7, 1000)}] >>`,
+        ...Array.from({ length: 1000 }, (_, i) => `<< ${widget} /Parent 6 0 R /AS /Off /AP << /N << /${i} << >> >> >> >>`),
+      ]),
+      form,
+    )
+    assert.deepEqual([radio.truncated, radio.fields.length], [true, 1])
+  }
+  {
+    // A form whose names cost more to read than the allowance is not
+    // loaded: fields that share a long /T, and fields under a long chain of
+    // /Parent.
+    const shared = timed('1,000 fields sharing a name of 4 MB', formPdf(1000, () => `<< ${widget} /FT /Tx /T 5 0 R >>`, letters(4 * MB)), form)
+    assert.deepEqual([shared.tooLarge, shared.truncated, shared.fields, shared.fieldsRoot], [true, false, [], []])
+    const levels = 20000
+    const chain = timed(
+      '20,000 fields under 20,000 parents',
+      buildPdf([
+        ...head(`/Annots [${refs(6, levels)}]`, '/AcroForm 4 0 R'),
+        `<< /Fields [${refs(6, levels)}] >>`,
+        '(x)',
+        ...Array.from({ length: levels }, (_, i) => `<< ${widget} /FT /Tx /T (f${i}) /Parent ${6 + levels} 0 R >>`),
+        ...Array.from({ length: levels }, (_, i) => `<< /T (p)${i + 1 < levels ? ` /Parent ${7 + levels + i} 0 R` : ''} >>`),
+      ]),
+      form,
+    )
+    assert.deepEqual([chain.tooLarge, chain.fields], [true, []])
+    // A /T is copied once for each level above it and its own, and a level
+    // costs 16: a name of 65,520 bytes under 1,023 parents without one
+    // costs 64 MB exactly, and one byte more is too much.
+    for (const [count, tooLarge] of [
+      [65520, false],
+      [65521, true],
+    ]) {
+      const report = timed(
+        `a name of ${count} bytes under 1,023 parents`,
+        buildPdf([
+          ...head('/Annots [6 0 R]', '/AcroForm 4 0 R'),
+          '<< /Fields [6 0 R] >>',
+          '(x)',
+          `<< ${widget} /FT /Tx /T ${letters(count)} /Parent 7 0 R >>`,
+          ...Array.from({ length: 1023 }, (_, i) => `<< ${i < 1022 ? `/Parent ${8 + i} 0 R` : ''} >>`),
+        ]),
+        form,
+      )
+      assert.deepEqual([report.tooLarge, report.fields.length, report.fields[0]?.name === 'a'.repeat(65520)], [tooLarge, tooLarge ? 0 : 1, !tooLarge], `${count} bytes`)
+    }
+    // A form too large gives its signatures while their names fit the
+    // allowance: 15 names of 4 MB do, and the list ends at the next, cut.
+    const signed = timed(
+      '1,000 signatures sharing a name of 4 MB',
+      formPdf(1000, () => `<< ${widget} /FT /Sig /T 5 0 R /V << /Type /Sig /Filter /Adobe.PPKLite >> >>`, escapes(4 * MB)),
+      form,
+    )
+    assert.deepEqual([signed.tooLarge, signed.truncated, signed.signatures.length], [true, true, 16])
+    assert.deepEqual(
+      signed.signatures.map((entry) => [entry.field, entry.truncated === true]),
+      Array.from({ length: 16 }, (_, i) => ['', i === 15]),
+    )
+    // /CO entries are found by name while their names fit: 15 of 4 MB do,
+    // and the rest are -1 with the report "truncated".
+    const order = timed(
+      '5,000 /CO entries naming one dictionary',
+      buildPdf([...head('/Annots [7 0 R]', '/AcroForm 4 0 R'), `<< /Fields [7 0 R] /CO [7 0 R ${'6 0 R '.repeat(5000)}] >>`, escapes(4 * MB), '<< /FT /Tx /T 5 0 R >>', `<< ${widget} /FT /Tx /T (f) >>`]),
+      form,
+    )
+    assert.deepEqual([order.tooLarge, order.truncated, order.calculationOrder.length, order.calculationOrder[0]], [false, true, 5001, 0])
+    assert.ok(order.calculationOrder.slice(1).every((index) => index === -1))
+  }
+}
+
 m._INK_Destroy()
 // SMOKE_OUT, SMOKE_FORM_OUT and SMOKE_IMAGE_OUT name files to receive the saved
 // documents, for qpdf --check: the appearance document, the text box, border
