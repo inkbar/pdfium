@@ -2,8 +2,8 @@
 // Copyright 2026 Edward Coleridge Smith
 //
 // See links.h. Reads dictionaries directly, with CPDF_Dest for a destination's
-// page and fit, CPDF_Action for a JavaScript action's source and
-// CPDF_NameTree for named destinations.
+// page and fit, CPDF_NameTree for named destinations and report.h for the
+// report's budget and its bounded reads of text.
 
 #include "inkbar/links.h"
 
@@ -26,7 +26,6 @@
 #include "core/fpdfapi/parser/cpdf_object.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_string.h"
-#include "core/fpdfdoc/cpdf_action.h"
 #include "core/fpdfdoc/cpdf_dest.h"
 #include "core/fpdfdoc/cpdf_nametree.h"
 #include "core/fxcrt/bytestring.h"
@@ -36,6 +35,7 @@
 #include "core/fxcrt/widestring.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
 #include "inkbar/json.h"
+#include "inkbar/report.h"
 
 namespace {
 
@@ -47,6 +47,8 @@ constexpr size_t kMaxArgKinds = 8;
 // escapes included, and the most all the sources of one page's links write.
 constexpr size_t kMaxScriptBytes = 4096;
 constexpr size_t kMaxPageScriptBytes = 1048576;
+// Room left for the keys and brackets around a report's lists.
+constexpr size_t kClosing = 64;
 
 // Indexed by the PDFDEST_VIEW_* values CPDF_Dest::GetZoomMode() returns.
 constexpr std::array<const char*, 9> kFitNames = {
@@ -56,6 +58,48 @@ using inkbar::json::AppendHex;
 using inkbar::json::AppendName;
 using inkbar::json::AppendNumber;
 using inkbar::json::AppendText;
+using inkbar::report::Budget;
+using inkbar::report::kMaxReportBytes;
+using inkbar::report::kMaxTextBytes;
+using inkbar::report::ScriptReader;
+
+// What the entries of one report share.
+struct Report {
+  // The bytes the report may still write.
+  Budget budget{kMaxReportBytes - kClosing};
+  // Reads the /JS and /Title streams, each once.
+  ScriptReader reader{&budget};
+  // The bytes of the entry being written that their writer charged.
+  size_t charged = 0;
+  // The bytes the scripts of this page's links have written so far, or null
+  // outside a page.
+  size_t* page_scripts = nullptr;
+};
+
+// A string's bytes as the text PDFium decodes from them, read, cut and
+// charged as inkbar::report::AppendDecodedText does it. Returns the bytes
+// written inside the JSON string.
+size_t AppendCharged(std::string* out,
+                     const ByteString& bytes,
+                     size_t limit,
+                     Report* report,
+                     bool* cut) {
+  const size_t before = out->size();
+  inkbar::report::AppendDecodedText(out, bytes, limit, &report->budget, cut);
+  const size_t written = out->size() - before;
+  // The quotes are left for the entry to charge.
+  report->charged += written - 2;
+  return written - 2;
+}
+
+// Charges the |written| bytes of an entry, less what their writers charged.
+// False when the budget cannot take them or a writer spent it: the entry is
+// left out and the list ends there.
+bool ChargeEntry(Report* report, size_t written) {
+  const size_t charged = std::min(report->charged, written);
+  report->charged = 0;
+  return !report->budget.spent() && report->budget.Take(written - charged);
+}
 
 void AppendKey(std::string* out, const char* key) {
   out->push_back('"');
@@ -246,12 +290,10 @@ void AppendFile(std::string* out, const CPDF_Dictionary* action) {
   out->append("null");
 }
 
-// |page_scripts|: the bytes the scripts of this page's links have written so
-// far, or null outside a page.
 void AppendAction(std::string* out,
                   CPDF_Document* doc,
                   const CPDF_Dictionary* action,
-                  size_t* page_scripts) {
+                  Report* report) {
   if (!action) {
     out->append("null");
     return;
@@ -302,16 +344,28 @@ void AppendAction(std::string* out,
   } else if (s == "JavaScript") {
     out->push_back(',');
     AppendKey(out, "js");
-    CPDF_Action js(pdfium::WrapRetain(action));
+    // As CPDF_Action::GetJavaScript() finds it.
+    RetainPtr<const CPDF_Object> js = action->GetDirectObjectFor("JS");
     size_t outside_page = 0;
-    size_t* written = page_scripts ? page_scripts : &outside_page;
-    const size_t limit =
-        page_scripts
-            ? std::min(kMaxScriptBytes, kMaxPageScriptBytes - *page_scripts)
-            : kMaxScriptBytes;
+    size_t* written =
+        report->page_scripts ? report->page_scripts : &outside_page;
+    const size_t limit = report->page_scripts
+                             ? std::min(kMaxScriptBytes,
+                                        kMaxPageScriptBytes - *written)
+                             : kMaxScriptBytes;
     bool cut = false;
-    AppendText(out, inkbar::json::CutText(js.GetJavaScript(), limit, written,
-                                          &cut));
+    if (js && js->IsString()) {
+      // Only the start of a string is read, however long it is.
+      *written += AppendCharged(out, js->GetString(), limit, report, &cut);
+    } else if (js && js->IsStream() && report->reader.Work(1)) {
+      bool read_cut = false;
+      const WideString& text = report->reader.Text(js.Get(), &read_cut);
+      AppendText(out, inkbar::json::CutText(text, limit, written, &cut));
+      cut = cut || read_cut;
+    } else {
+      cut = js && js->IsStream();
+      out->append("\"\"");
+    }
     if (cut) {
       out->push_back(',');
       AppendKey(out, "scriptTruncated");
@@ -360,7 +414,7 @@ void AppendLink(std::string* out,
                 const CPDF_Dictionary* annot,
                 const CPDF_Array* rect,
                 const CPDF_Array* quads,
-                size_t* page_scripts) {
+                Report* report) {
   out->push_back('{');
   AppendKey(out, "index");
   out->append(std::to_string(index));
@@ -409,7 +463,7 @@ void AppendLink(std::string* out,
   out->push_back(',');
   AppendKey(out, "action");
   RetainPtr<const CPDF_Object> a = EntryFor(annot, "A");
-  AppendAction(out, doc, a ? a->AsDictionary() : nullptr, page_scripts);
+  AppendAction(out, doc, a ? a->AsDictionary() : nullptr, report);
   out->push_back(',');
   AppendKey(out, "aa");
   RetainPtr<const CPDF_Object> aa_object = EntryFor(annot, "AA");
@@ -418,7 +472,7 @@ void AppendLink(std::string* out,
   if (!trigger && aa) {
     trigger = aa->GetDictFor("U");
   }
-  AppendAction(out, doc, trigger.Get(), page_scripts);
+  AppendAction(out, doc, trigger.Get(), report);
   out->push_back('}');
 }
 
@@ -429,12 +483,16 @@ struct OutlineWalk {
   size_t items = 0;
   bool truncated = false;
   bool stopped = false;
+  Report report;
 };
 
-void AppendOutlineItem(OutlineWalk* walk,
+// False when the report's budget could not take the item: it is left out.
+bool AppendOutlineItem(OutlineWalk* walk,
                        const CPDF_Dictionary* item,
                        int depth) {
   std::string* out = walk->out;
+  Report* report = &walk->report;
+  const size_t mark = out->size();
   if (walk->items > 0) {
     out->push_back(',');
   }
@@ -443,7 +501,24 @@ void AppendOutlineItem(OutlineWalk* walk,
   out->append(std::to_string(depth));
   out->push_back(',');
   AppendKey(out, "title");
-  AppendText(out, item->GetUnicodeTextFor("Title"));
+  // As CPDF_Dictionary::GetUnicodeTextFor() reads it: a string's or a name's
+  // bytes, or a stream's data, as text.
+  RetainPtr<const CPDF_Object> title = item->GetDirectObjectFor("Title");
+  bool cut = false;
+  if (title && (title->IsString() || title->IsName())) {
+    AppendCharged(out, title->GetString(), kMaxTextBytes, report, &cut);
+  } else if (title && title->IsStream() && report->reader.Work(1)) {
+    bool read_cut = false;
+    const WideString& text = report->reader.Text(title.Get(), &read_cut);
+    size_t written = 0;
+    AppendText(out,
+               inkbar::json::CutText(text, kMaxTextBytes, &written, &cut));
+    cut = cut || read_cut;
+  } else {
+    cut = title && title->IsStream();
+    out->append("\"\"");
+  }
+  walk->truncated = walk->truncated || cut;
   out->push_back(',');
   AppendKey(out, "flags");
   out->append(std::to_string(item->GetIntegerFor("F")));
@@ -456,9 +531,14 @@ void AppendOutlineItem(OutlineWalk* walk,
   out->push_back(',');
   AppendKey(out, "action");
   RetainPtr<const CPDF_Object> a = EntryFor(item, "A");
-  AppendAction(out, walk->doc, a ? a->AsDictionary() : nullptr, nullptr);
+  AppendAction(out, walk->doc, a ? a->AsDictionary() : nullptr, report);
   out->push_back('}');
+  if (!ChargeEntry(report, out->size() - mark)) {
+    out->resize(mark);
+    return false;
+  }
   ++walk->items;
+  return true;
 }
 
 // Appends the children of |parent|, which sit at |depth|, and theirs.
@@ -474,7 +554,11 @@ void WalkOutline(OutlineWalk* walk, const CPDF_Dictionary* parent, int depth) {
       walk->stopped = walk->items >= kMaxOutlineItems;
       return;
     }
-    AppendOutlineItem(walk, item.Get(), depth);
+    if (!AppendOutlineItem(walk, item.Get(), depth)) {
+      walk->truncated = true;
+      walk->stopped = true;
+      return;
+    }
     WalkOutline(walk, item.Get(), depth + 1);
   }
 }
@@ -515,7 +599,10 @@ char* INK_Links_Page(FPDF_DOCUMENT doc, int page_index) {
   std::string links_json = "\"links\":[";
   bool first_annot = true;
   bool first_link = true;
+  bool truncated = false;
   size_t page_scripts = 0;
+  Report report;
+  report.page_scripts = &page_scripts;
   RetainPtr<const CPDF_Array> annots = page->GetArrayFor("Annots");
   for (size_t i = 0; annots && i < annots->size(); ++i) {
     // Only a dictionary is an annotation. GetDictAt() would also give a
@@ -532,30 +619,50 @@ char* INK_Links_Page(FPDF_DOCUMENT doc, int page_index) {
     RetainPtr<const CPDF_Object> quads_object =
         EntryFor(annot.Get(), "QuadPoints");
     const CPDF_Array* quads = quads_object ? quads_object->AsArray() : nullptr;
+    // Reading an array's numbers is charged one a number, so an array many
+    // annotations share is not read without end.
+    if (quads && !report.budget.Take(quads->size())) {
+      truncated = true;
+      break;
+    }
     const bool quads_well_formed = quads && !quads->IsEmpty() &&
                                    quads->size() % 8 == 0 &&
                                    AllFiniteNumbers(quads);
     const bool quads_ok = !quads_object || quads_well_formed;
 
+    const size_t annots_mark = annots_json.size();
+    const size_t links_mark = links_json.size();
     if (!first_annot) {
       annots_json.push_back(',');
     }
-    first_annot = false;
     AppendAnnotEntry(&annots_json, i, annot.Get(), rect_ok, !!quads_object,
                      quads_ok);
-
-    if (annot->GetNameFor("Subtype") != "Link") {
-      continue;
+    const bool link = annot->GetNameFor("Subtype") == "Link";
+    if (link) {
+      if (!first_link) {
+        links_json.push_back(',');
+      }
+      AppendLink(&links_json, pdf, i, annot.Get(), rect_ok ? rect : nullptr,
+                 quads_well_formed ? quads : nullptr, &report);
     }
-    if (!first_link) {
-      links_json.push_back(',');
+    // An annotation the budget cannot take is left out of both lists, and
+    // they end there.
+    if (!ChargeEntry(&report, annots_json.size() - annots_mark +
+                                  links_json.size() - links_mark)) {
+      annots_json.resize(annots_mark);
+      links_json.resize(links_mark);
+      truncated = true;
+      break;
     }
-    first_link = false;
-    AppendLink(&links_json, pdf, i, annot.Get(), rect_ok ? rect : nullptr,
-               quads_well_formed ? quads : nullptr, &page_scripts);
+    first_annot = false;
+    first_link = first_link && !link;
   }
   annots_json.append("],");
-  links_json.append("]}");
+  links_json.push_back(']');
+  if (truncated) {
+    links_json.append(",\"truncated\":true");
+  }
+  links_json.push_back('}');
   return Copy(annots_json + links_json);
 }
 

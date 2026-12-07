@@ -19,6 +19,13 @@ extern "C" {
 // or NULL when it could not read (no such page, no document). Only the first
 // action of a chain is read.
 //
+// INK_Links_Page and INK_Outline each write at most 16 MB (report.h's
+// kMaxReportBytes). An entry is charged the bytes it writes; one the report
+// cannot take is left out, the list ends there and the report says
+// "truncated". An entry's hex strings and numbers are written whole before
+// it is charged, so one entry may hold for a moment what the objects it
+// names hold.
+//
 // Dest   = { "page": 3, "pageRef": [12, 0] | null, "fit": "XYZ",
 //            "args": [72, 700, null, null], "argCount": 3,
 //            "argKinds": ["number", "number", "null"], "argIndirect": false,
@@ -68,6 +75,17 @@ extern "C" {
 // all; once that is spent, each later script is written empty.
 // "scriptTruncated" is present, and true, only when a script was cut. A
 // name's bytes above 0x7F are written as the code points U+0080 to U+00FF.
+// Only the start of /JS is read. Of a string, at most twice the bytes the
+// script may write and 4 more, ending between characters and outside a
+// language escape (report.h's AppendDecodedText): a longer string is cut
+// there, and says so even when language escapes left it less text than the
+// cap. A string that language escapes make shorter than a quarter of the
+// bytes read is charged that quarter. A stream is read as the form report
+// reads a /JS stream (report.h's ScriptReader): once a report however many
+// actions share it, at most its first 16 MB, within the 64 MB a report may
+// read and decode from streams, and not at all when its filters could give
+// more than that from the bytes stored; a stream cut or not read says
+// "scriptTruncated", and one not read is written empty.
 
 // Reads /Annots from the page dictionary without parsing the page's content.
 // { "annots": [ { "index": 0, "subtype": "Link", "flags": 4, "obj": 12,
@@ -75,7 +93,12 @@ extern "C" {
 //                 "quadsOk": true } ],
 //   "links":  [ { "index": 0, "rect": [l,b,r,t], "quads": [x1,y1,...] | null,
 //                 "dest": Dest | null, "destInvalid": true,
-//                 "action": Action | null, "aa": Action | null } ] }
+//                 "action": Action | null, "aa": Action | null } ],
+//   "truncated": true }
+// "truncated" is present, and true, only when the report's 16 MB ended the
+// lists: both end at the same annotation, and the ones after it are in
+// neither. Reading /QuadPoints is charged one byte a number, so an array
+// that many annotations share ends them the same way.
 // "annots" has an entry for every dictionary in /Annots, "index" its place
 // there; any other entry, a stream included, is skipped. "obj" is 0 for a
 // direct object, and so is "generation". "rectOk": /Rect is 4 finite numbers.
@@ -97,7 +120,15 @@ char* INK_Links_Page(FPDF_DOCUMENT doc, int page_index);
 //   "truncated": false }
 // Depth first. "flags" is /F (1 italic, 2 bold), "count" /Count. Stops at
 // depth 64 (depths 0 to 63) and at 100,000 items, and never visits an object
-// twice; "truncated" is true when any of the three cut it short.
+// twice; "truncated" is true when any of the three cut it short, when the
+// report's 16 MB ended the list, and when a title was cut.
+// "title" is /Title as PDFium decodes it, cut after the last character that
+// ends within 1 MB (1,048,576 written bytes). Of a string or a name at most
+// the first 2 MB + 4 bytes are read, as AppendDecodedText reads them, and a
+// title that language escapes make shorter than a quarter of the bytes read
+// is charged that quarter; a stream is read as a /JS stream is, and is
+// written empty when it is not read. An item's "js" is not counted against
+// any page's scripts.
 char* INK_Outline(FPDF_DOCUMENT doc);
 
 // |name|: |len| bytes as the file has them. Looks in /Names /Dests, then the
