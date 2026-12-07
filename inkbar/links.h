@@ -22,9 +22,20 @@ extern "C" {
 // INK_Links_Page and INK_Outline each write at most 16 MB (report.h's
 // kMaxReportBytes). An entry is charged the bytes it writes; one the report
 // cannot take is left out, the list ends there and the report says
-// "truncated". An entry's hex strings and numbers are written whole before
-// it is charged, so one entry may hold for a moment what the objects it
-// names hold.
+// "truncated". What can be long is charged before it is written: a hex
+// string twice its bytes, a name its bytes, /QuadPoints 16 a number, text
+// as report.h's AppendDecodedText charges it. So an entry the report cannot
+// take writes none of the string, name or array that was too much, however
+// long the object is (one inside an object stream can be far longer than
+// the file). PDFium still parses an object the report reads, which holds it
+// in memory whole.
+//
+// A destination's page is looked up as CPDF_Dest::GetDestPageIndex() does
+// it, once a report for each object (PageFinder below). PDFium reads its
+// page list for it, which is as long as the page tree's /Count says, so each
+// lookup is charged the page count against 268,435,456 entries a report.
+// Once that is spent a page not looked up before is -1 and the report says
+// "truncated"; its lists go on.
 //
 // Dest   = { "page": 3, "pageRef": [12, 0] | null, "fit": "XYZ",
 //            "args": [72, 700, null, null], "argCount": 3,
@@ -83,9 +94,16 @@ extern "C" {
 // bytes read is charged that quarter. A stream is read as the form report
 // reads a /JS stream (report.h's ScriptReader): once a report however many
 // actions share it, at most its first 16 MB, within the 64 MB a report may
-// read and decode from streams, and not at all when its filters could give
-// more than that from the bytes stored; a stream cut or not read says
-// "scriptTruncated", and one not read is written empty.
+// read and decode from streams; a Flate stream, alone or after ASCII85 and
+// ASCIIHex filters, is inflated to the cap whatever its length, and any
+// other filter chain is not read at all when it could give more than the
+// allowance has left from the bytes stored. A stream cut or not read says
+// "scriptTruncated", and one not read is written empty. The reader keeps
+// 16 MB of decoded text a report (4 bytes a character, at most 4 MB written
+// of each stream), which a page's stream scripts share: past it a stream is
+// not read. Bytes that give no text count like language escapes: a string
+// that opens with 8,196 bytes that are not valid UTF-8 after a UTF-8 byte
+// order mark is written empty and says "scriptTruncated".
 
 // Reads /Annots from the page dictionary without parsing the page's content.
 // { "annots": [ { "index": 0, "subtype": "Link", "flags": 4, "obj": 12,
@@ -96,9 +114,12 @@ extern "C" {
 //                 "action": Action | null, "aa": Action | null } ],
 //   "truncated": true }
 // "truncated" is present, and true, only when the report's 16 MB ended the
-// lists: both end at the same annotation, and the ones after it are in
-// neither. Reading /QuadPoints is charged one byte a number, so an array
-// that many annotations share ends them the same way.
+// lists (both end at the same annotation, and the ones after it are in
+// neither) or a destination's page was not looked up. Reading /QuadPoints is
+// charged one byte a number for every annotation, and writing a link's 16 a
+// number, so an array that many annotations share ends the lists the same
+// way, and so does a link's array of more than 1,000,000 numbers (in
+// practice about 986,000, what 16 MB take at 17 a number).
 // "annots" has an entry for every dictionary in /Annots, "index" its place
 // there; any other entry, a stream included, is skipped. "obj" is 0 for a
 // direct object, and so is "generation". "rectOk": /Rect is 4 finite numbers.
@@ -121,7 +142,8 @@ char* INK_Links_Page(FPDF_DOCUMENT doc, int page_index);
 // Depth first. "flags" is /F (1 italic, 2 bold), "count" /Count. Stops at
 // depth 64 (depths 0 to 63) and at 100,000 items, and never visits an object
 // twice; "truncated" is true when any of the three cut it short, when the
-// report's 16 MB ended the list, and when a title was cut.
+// report's 16 MB ended the list, when a title was cut, and when a
+// destination's page was not looked up.
 // "title" is /Title as PDFium decodes it, cut after the last character that
 // ends within 1 MB (1,048,576 written bytes). Of a string or a name at most
 // the first 2 MB + 4 bytes are read, as AppendDecodedText reads them, and a
@@ -142,19 +164,53 @@ void INK_Json_Free(char* json);
 #ifdef __cplusplus
 }  // extern "C"
 
+#include <stdint.h>
+
+#include <map>
 #include <string>
 
+class CPDF_Array;
 class CPDF_Document;
 class CPDF_Object;
 
 namespace inkbar::links {
 
-// Writes |dest| as the Dest above for a destination of this file (a page
-// number that is not a page of |doc| is -1), or null when it is neither a
-// string, a name nor an array. A named destination's bytes are written whole.
+// The most entries of the document's page list one report's destinations may
+// have read for them. PDFium finds the page a destination names by reading
+// its page list, which is as long as the page tree's /Count says (up to
+// 1,048,575, whatever the tree holds), to the end for an object that is no
+// page. 268,435,456 entries take about half a second; a file of 16,384 pages
+// can name each of them.
+constexpr uint64_t kMaxPageScan = 268435456;
+
+// Finds the pages the explicit destinations of one report name. An object is
+// looked up once a report, and each lookup is charged the page count before
+// it is made.
+class PageFinder {
+ public:
+  explicit PageFinder(CPDF_Document* doc) : doc_(doc) {}
+  PageFinder(const PageFinder&) = delete;
+  PageFinder& operator=(const PageFinder&) = delete;
+
+  CPDF_Document* doc() const { return doc_; }
+  // What CPDF_Dest::GetDestPageIndex() gives |dest|. Once the allowance is
+  // spent a page that was not looked up before is -1 and |*cut| is set.
+  int IndexOf(const CPDF_Array* dest, bool* cut);
+
+ private:
+  CPDF_Document* const doc_;
+  std::map<uint32_t, int> found_;
+  uint64_t left_ = kMaxPageScan;
+};
+
+// Writes |dest| as the Dest above for an explicit destination of this file
+// (a page number that is not a page of the document is -1, and so is one
+// |pages| did not look up, which sets |*cut|), or null when it is not an
+// array.
 void AppendLocalDest(std::string* out,
-                     CPDF_Document* doc,
-                     const CPDF_Object* dest);
+                     PageFinder* pages,
+                     const CPDF_Object* dest,
+                     bool* cut);
 
 }  // namespace inkbar::links
 #endif

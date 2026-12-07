@@ -49,6 +49,8 @@ constexpr size_t kMaxScriptBytes = 4096;
 constexpr size_t kMaxPageScriptBytes = 1048576;
 // Room left for the keys and brackets around a report's lists.
 constexpr size_t kClosing = 64;
+// What a number of /QuadPoints is charged before it is written.
+constexpr size_t kNumberCost = 16;
 
 // Indexed by the PDFDEST_VIEW_* values CPDF_Dest::GetZoomMode() returns.
 constexpr std::array<const char*, 9> kFitNames = {
@@ -58,13 +60,19 @@ using inkbar::json::AppendHex;
 using inkbar::json::AppendName;
 using inkbar::json::AppendNumber;
 using inkbar::json::AppendText;
+using inkbar::links::PageFinder;
 using inkbar::report::Budget;
+using inkbar::report::kMaxNumbers;
 using inkbar::report::kMaxReportBytes;
 using inkbar::report::kMaxTextBytes;
 using inkbar::report::ScriptReader;
 
 // What the entries of one report share.
 struct Report {
+  explicit Report(CPDF_Document* doc) : pages(doc) {}
+  Report(const Report&) = delete;
+  Report& operator=(const Report&) = delete;
+
   // The bytes the report may still write.
   Budget budget{kMaxReportBytes - kClosing};
   // Reads the /JS and /Title streams, each once.
@@ -74,7 +82,39 @@ struct Report {
   // The bytes the scripts of this page's links have written so far, or null
   // outside a page.
   size_t* page_scripts = nullptr;
+  // Finds the pages destinations name, each once.
+  PageFinder pages;
+  // A destination's page was not looked up.
+  bool pages_cut = false;
 };
+
+// |bytes| as hex, charged before they are written. When the budget cannot
+// take them it is spent and "" is written: the entry is left out.
+void AppendChargedHex(std::string* out,
+                      const ByteString& bytes,
+                      Report* report) {
+  const size_t length = bytes.GetLength();
+  if (length > report->budget.left() / 2 ||
+      !report->budget.Take(2 * length)) {
+    report->budget.Spend();
+    out->append("\"\"");
+    return;
+  }
+  report->charged += 2 * length;
+  AppendHex(out, bytes);
+}
+
+// A name, charged its length before it is written, as AppendChargedHex.
+void AppendChargedName(std::string* out,
+                       const ByteString& name,
+                       Report* report) {
+  if (!report->budget.Take(name.GetLength())) {
+    out->append("\"\"");
+    return;
+  }
+  report->charged += name.GetLength();
+  AppendName(out, name);
+}
 
 // A string's bytes as the text PDFium decodes from them, read, cut and
 // charged as inkbar::report::AppendDecodedText does it. Returns the bytes
@@ -216,15 +256,23 @@ void AppendShape(std::string* out, const CPDF_Array* array) {
 // launch's /D names a page of another file, and its number is kept as it is.
 enum class Where { kLocal, kRemote };
 
-// For a local destination, a page number that is not a page of |doc| is -1.
+// For a local destination, a page number that is not a page of the document
+// is -1, and so is one |pages| did not look up, which sets |*cut|. A named
+// destination is charged to |report|; without one it is null.
 void AppendDest(std::string* out,
-                CPDF_Document* doc,
+                PageFinder* pages,
                 const CPDF_Object* dest,
-                Where where) {
+                Where where,
+                Report* report,
+                bool* cut) {
   if (dest && (dest->IsString() || dest->IsName())) {
+    if (!report) {
+      out->append("null");
+      return;
+    }
     out->push_back('{');
     AppendKey(out, "nameHex");
-    AppendHex(out, dest->GetString());
+    AppendChargedHex(out, dest->GetString(), report);
     out->push_back('}');
     return;
   }
@@ -236,8 +284,9 @@ void AppendDest(std::string* out,
   CPDF_Dest explicit_dest(pdfium::WrapRetain(array));
   out->push_back('{');
   AppendKey(out, "page");
-  int page = explicit_dest.GetDestPageIndex(doc);
-  if (where == Where::kLocal && (page < 0 || page >= doc->GetPageCount())) {
+  int page = pages->IndexOf(array, cut);
+  if (where == Where::kLocal &&
+      (page < 0 || page >= pages->doc()->GetPageCount())) {
     page = -1;
   }
   out->append(std::to_string(page));
@@ -272,17 +321,19 @@ void AppendDest(std::string* out,
 
 // /F of a remote go-to or a launch: a string, or the first string of a file
 // specification's platform entries, in the order PDF.js reads them.
-void AppendFile(std::string* out, const CPDF_Dictionary* action) {
+void AppendFile(std::string* out,
+                const CPDF_Dictionary* action,
+                Report* report) {
   RetainPtr<const CPDF_Object> file = EntryFor(action, "F");
   if (file && file->IsString()) {
-    AppendHex(out, file->GetString());
+    AppendChargedHex(out, file->GetString(), report);
     return;
   }
   if (const CPDF_Dictionary* spec = file ? file->AsDictionary() : nullptr) {
     for (const char* key : {"UF", "F", "Unix", "Mac", "DOS"}) {
       RetainPtr<const CPDF_Object> entry = EntryFor(spec, key);
       if (entry && entry->IsString()) {
-        AppendHex(out, entry->GetString());
+        AppendChargedHex(out, entry->GetString(), report);
         return;
       }
     }
@@ -291,7 +342,6 @@ void AppendFile(std::string* out, const CPDF_Dictionary* action) {
 }
 
 void AppendAction(std::string* out,
-                  CPDF_Document* doc,
                   const CPDF_Dictionary* action,
                   Report* report) {
   if (!action) {
@@ -301,13 +351,13 @@ void AppendAction(std::string* out,
   const ByteString s = action->GetNameFor("S");
   out->push_back('{');
   AppendKey(out, "s");
-  AppendName(out, s);
+  AppendChargedName(out, s, report);
   if (s == "URI") {
     out->push_back(',');
     AppendKey(out, "uriHex");
     RetainPtr<const CPDF_Object> uri = EntryFor(action, "URI");
     const bool readable = uri && (uri->IsString() || uri->IsName());
-    AppendHex(out, readable ? uri->GetString() : ByteString());
+    AppendChargedHex(out, readable ? uri->GetString() : ByteString(), report);
     out->push_back(',');
     AppendKey(out, "uriKind");
     out->append(!readable          ? "null"
@@ -316,11 +366,12 @@ void AppendAction(std::string* out,
   } else if (s == "GoTo") {
     out->push_back(',');
     AppendKey(out, "dest");
-    AppendDest(out, doc, EntryFor(action, "D").Get(), Where::kLocal);
+    AppendDest(out, &report->pages, EntryFor(action, "D").Get(), Where::kLocal,
+               report, &report->pages_cut);
   } else if (s == "GoToR" || s == "Launch") {
     out->push_back(',');
     AppendKey(out, "fileHex");
-    AppendFile(out, action);
+    AppendFile(out, action, report);
     out->push_back(',');
     AppendKey(out, "fileKind");
     RetainPtr<const CPDF_Object> file = EntryFor(action, "F");
@@ -330,7 +381,8 @@ void AppendAction(std::string* out,
                                        : "null");
     out->push_back(',');
     AppendKey(out, "dest");
-    AppendDest(out, doc, EntryFor(action, "D").Get(), Where::kRemote);
+    AppendDest(out, &report->pages, EntryFor(action, "D").Get(),
+               Where::kRemote, report, &report->pages_cut);
     out->push_back(',');
     AppendKey(out, "newWindow");
     const CPDF_Boolean* new_window =
@@ -340,7 +392,8 @@ void AppendAction(std::string* out,
     out->push_back(',');
     AppendKey(out, "name");
     RetainPtr<const CPDF_Object> name = EntryFor(action, "N");
-    AppendName(out, name && name->IsName() ? name->GetString() : ByteString());
+    AppendChargedName(
+        out, name && name->IsName() ? name->GetString() : ByteString(), report);
   } else if (s == "JavaScript") {
     out->push_back(',');
     AppendKey(out, "js");
@@ -380,13 +433,14 @@ void AppendAnnotEntry(std::string* out,
                       const CPDF_Dictionary* annot,
                       bool rect_ok,
                       bool has_quads,
-                      bool quads_ok) {
+                      bool quads_ok,
+                      Report* report) {
   out->push_back('{');
   AppendKey(out, "index");
   out->append(std::to_string(index));
   out->push_back(',');
   AppendKey(out, "subtype");
-  AppendName(out, annot->GetNameFor("Subtype"));
+  AppendChargedName(out, annot->GetNameFor("Subtype"), report);
   out->push_back(',');
   AppendKey(out, "flags");
   out->append(std::to_string(annot->GetIntegerFor("F")));
@@ -409,7 +463,6 @@ void AppendAnnotEntry(std::string* out,
 }
 
 void AppendLink(std::string* out,
-                CPDF_Document* doc,
                 size_t index,
                 const CPDF_Dictionary* annot,
                 const CPDF_Array* rect,
@@ -436,7 +489,13 @@ void AppendLink(std::string* out,
   AppendNumber(out, box.top);
   out->append("],");
   AppendKey(out, "quads");
-  if (quads) {
+  // The numbers are charged 16 each before any is written.
+  if (quads && (quads->size() > kMaxNumbers ||
+                !report->budget.Take(kNumberCost * quads->size()))) {
+    report->budget.Spend();
+    out->append("null");
+  } else if (quads) {
+    report->charged += kNumberCost * quads->size();
     out->push_back('[');
     for (size_t i = 0; i < quads->size(); ++i) {
       if (i > 0) {
@@ -451,7 +510,8 @@ void AppendLink(std::string* out,
   out->push_back(',');
   AppendKey(out, "dest");
   RetainPtr<const CPDF_Object> dest = EntryFor(annot, "Dest");
-  AppendDest(out, doc, dest.Get(), Where::kLocal);
+  AppendDest(out, &report->pages, dest.Get(), Where::kLocal, report,
+             &report->pages_cut);
   // /Dest is there, null included, but is no destination: not a string, a
   // name or an array.
   if (annot->KeyExist("Dest") &&
@@ -463,7 +523,7 @@ void AppendLink(std::string* out,
   out->push_back(',');
   AppendKey(out, "action");
   RetainPtr<const CPDF_Object> a = EntryFor(annot, "A");
-  AppendAction(out, doc, a ? a->AsDictionary() : nullptr, report);
+  AppendAction(out, a ? a->AsDictionary() : nullptr, report);
   out->push_back(',');
   AppendKey(out, "aa");
   RetainPtr<const CPDF_Object> aa_object = EntryFor(annot, "AA");
@@ -472,18 +532,17 @@ void AppendLink(std::string* out,
   if (!trigger && aa) {
     trigger = aa->GetDictFor("U");
   }
-  AppendAction(out, doc, trigger.Get(), report);
+  AppendAction(out, trigger.Get(), report);
   out->push_back('}');
 }
 
 struct OutlineWalk {
-  CPDF_Document* doc;
+  Report* report;
   std::string* out;
   std::set<const CPDF_Dictionary*> seen;
   size_t items = 0;
   bool truncated = false;
   bool stopped = false;
-  Report report;
 };
 
 // False when the report's budget could not take the item: it is left out.
@@ -491,7 +550,7 @@ bool AppendOutlineItem(OutlineWalk* walk,
                        const CPDF_Dictionary* item,
                        int depth) {
   std::string* out = walk->out;
-  Report* report = &walk->report;
+  Report* report = walk->report;
   const size_t mark = out->size();
   if (walk->items > 0) {
     out->push_back(',');
@@ -527,11 +586,12 @@ bool AppendOutlineItem(OutlineWalk* walk,
   out->append(std::to_string(item->GetIntegerFor("Count")));
   out->push_back(',');
   AppendKey(out, "dest");
-  AppendDest(out, walk->doc, EntryFor(item, "Dest").Get(), Where::kLocal);
+  AppendDest(out, &report->pages, EntryFor(item, "Dest").Get(), Where::kLocal,
+             report, &report->pages_cut);
   out->push_back(',');
   AppendKey(out, "action");
   RetainPtr<const CPDF_Object> a = EntryFor(item, "A");
-  AppendAction(out, walk->doc, a ? a->AsDictionary() : nullptr, report);
+  AppendAction(out, a ? a->AsDictionary() : nullptr, report);
   out->push_back('}');
   if (!ChargeEntry(report, out->size() - mark)) {
     out->resize(mark);
@@ -575,10 +635,46 @@ char* Copy(const std::string& text) {
 
 namespace inkbar::links {
 
+int PageFinder::IndexOf(const CPDF_Array* dest, bool* cut) {
+  // As CPDF_Dest::GetDestPageIndex() reads the first entry.
+  RetainPtr<const CPDF_Object> page = dest->GetDirectObjectAt(0);
+  if (!page) {
+    return -1;
+  }
+  if (page->IsNumber()) {
+    return page->GetInteger();
+  }
+  if (!page->IsDictionary()) {
+    return -1;
+  }
+  const uint32_t number = page->GetObjNum();
+  // A direct dictionary has no number to keep the answer under.
+  const auto known = number ? found_.find(number) : found_.end();
+  if (known != found_.end()) {
+    return known->second;
+  }
+  // CPDF_Document::GetPageIndex() reads its whole page list, as long as the
+  // page tree's /Count says, for an object that is no page.
+  const uint64_t cost =
+      std::max<uint64_t>(1, static_cast<uint64_t>(doc_->GetPageCount()));
+  if (cost > left_) {
+    left_ = 0;
+    *cut = true;
+    return -1;
+  }
+  left_ -= cost;
+  const int index = doc_->GetPageIndex(number);
+  if (number) {
+    found_.emplace(number, index);
+  }
+  return index;
+}
+
 void AppendLocalDest(std::string* out,
-                     CPDF_Document* doc,
-                     const CPDF_Object* dest) {
-  AppendDest(out, doc, dest, Where::kLocal);
+                     PageFinder* pages,
+                     const CPDF_Object* dest,
+                     bool* cut) {
+  AppendDest(out, pages, dest, Where::kLocal, nullptr, cut);
 }
 
 }  // namespace inkbar::links
@@ -601,7 +697,7 @@ char* INK_Links_Page(FPDF_DOCUMENT doc, int page_index) {
   bool first_link = true;
   bool truncated = false;
   size_t page_scripts = 0;
-  Report report;
+  Report report(pdf);
   report.page_scripts = &page_scripts;
   RetainPtr<const CPDF_Array> annots = page->GetArrayFor("Annots");
   for (size_t i = 0; annots && i < annots->size(); ++i) {
@@ -636,13 +732,13 @@ char* INK_Links_Page(FPDF_DOCUMENT doc, int page_index) {
       annots_json.push_back(',');
     }
     AppendAnnotEntry(&annots_json, i, annot.Get(), rect_ok, !!quads_object,
-                     quads_ok);
+                     quads_ok, &report);
     const bool link = annot->GetNameFor("Subtype") == "Link";
     if (link) {
       if (!first_link) {
         links_json.push_back(',');
       }
-      AppendLink(&links_json, pdf, i, annot.Get(), rect_ok ? rect : nullptr,
+      AppendLink(&links_json, i, annot.Get(), rect_ok ? rect : nullptr,
                  quads_well_formed ? quads : nullptr, &report);
     }
     // An annotation the budget cannot take is left out of both lists, and
@@ -659,7 +755,7 @@ char* INK_Links_Page(FPDF_DOCUMENT doc, int page_index) {
   }
   annots_json.append("],");
   links_json.push_back(']');
-  if (truncated) {
+  if (truncated || report.pages_cut) {
     links_json.append(",\"truncated\":true");
   }
   links_json.push_back('}');
@@ -673,7 +769,8 @@ char* INK_Outline(FPDF_DOCUMENT doc) {
     return nullptr;
   }
   std::string out = "{\"items\":[";
-  OutlineWalk walk{pdf, &out};
+  Report report(pdf);
+  OutlineWalk walk{&report, &out};
   const CPDF_Dictionary* root = pdf->GetRoot();
   RetainPtr<const CPDF_Dictionary> outlines =
       root ? root->GetDictFor("Outlines") : nullptr;
@@ -682,7 +779,7 @@ char* INK_Outline(FPDF_DOCUMENT doc) {
     WalkOutline(&walk, outlines.Get(), 0);
   }
   out.append("],\"truncated\":");
-  out.append(Boolean(walk.truncated));
+  out.append(Boolean(walk.truncated || report.pages_cut));
   out.push_back('}');
   return Copy(out);
 }
@@ -700,7 +797,9 @@ char* INK_Dest_Named(FPDF_DOCUMENT doc, const unsigned char* name, int len) {
       pdfium::span<const uint8_t>(name, static_cast<size_t>(len)))));
   RetainPtr<const CPDF_Array> dest = CPDF_NameTree::LookupNamedDest(pdf, key);
   std::string out;
-  AppendDest(&out, pdf, dest.Get(), Where::kLocal);
+  PageFinder pages(pdf);
+  bool cut = false;
+  AppendDest(&out, &pages, dest.Get(), Where::kLocal, nullptr, &cut);
   return Copy(out);
 }
 

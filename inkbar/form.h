@@ -146,10 +146,12 @@ extern "C" {
 // same file can list such a second dictionary too; and the walk stops at
 // 50,000 dictionaries, so signatures past them are missing and a caller must
 // not take the list as complete when "tooLarge" is set ("truncated" does not
-// say so). An entry the budget cut has "truncated": true and ends the list.
-// There the names are read within the name allowance "tooLarge" describes,
-// taken afresh: an entry whose name it cannot take has "field": "" and
-// "truncated": true, ends the list, and the report says "truncated".
+// say so). A cut entry has "truncated": true and ends the list, whatever
+// cut it (the budget, or a cap inside its signature or lock), and the report
+// says "truncated": a cut entry is always the last. In a form refused as
+// "tooLarge" the names are read within the name allowances "tooLarge"
+// describes, taken afresh: an entry whose name they cannot take (one over
+// 64 KB among them) has "field": "" and "truncated": true.
 //
 // A field: "name" its full name; "objectNumber" and "generation" absent for
 // a direct dictionary; "kind" PDFium's reading of /FT and /Ff; "flags" /Ff,
@@ -299,10 +301,12 @@ extern "C" {
 // in "fields" of the field whose full name its dictionary has (as
 // CPDF_InteractiveForm::GetFieldInCalculationOrder finds it), or -1;
 // "calculationOrderRefs" the same
-// entries as references, null for one that is not a reference. The entries'
-// names are read within the name allowance "tooLarge" describes, taken
-// afresh: once they have cost it, each later entry is -1 and the report says
-// "truncated". No name is read when "fields" is empty.
+// entries as references, null for one that is not a reference. The field is
+// CPDF_InteractiveForm::GetFieldByDict()'s, which reads the entry's full
+// name. The names are read within the name allowances "tooLarge" describes,
+// taken afresh: from the first entry they cannot take (one whose name is
+// over 64 KB, or once the entries' names have cost them) each entry is -1
+// and the report says "truncated". No name is read when "fields" is empty.
 // "fieldTreeDepth" is the deepest level of /Fields and /Kids below /Fields
 // (1 for a top-level field), and "fieldTreeRevisits" whether the walk reached
 // a dictionary or a /Kids array a second time (a loop, or one shared). The
@@ -310,20 +314,27 @@ extern "C" {
 // deep.
 //
 // "tooLarge": the form is refused, not cut short. When the field tree holds
-// more than 50,000 dictionaries, or those and the widgets the page sweep would
-// add to the form (widget annotations outside the tree with /FT along
-// /Parent) number more than 50,000, PDFium's form is not loaded and "fields"
+// more than 50,000 dictionaries, or those and the dictionaries the page sweep
+// would add to the form number more than 50,000, PDFium's form is not loaded
+// and "fields"
 // is []: its field tree takes time that grows with the square of what it
 // loads, about 19 s for 50,000 fields, so no part of the list can be had
 // cheaply. /CO is still reported.
+// The sweep adds each widget annotation outside the tree with /FT along
+// /Parent, and with it what PDFium loads for it: every dictionary under the
+// top of the widget's /Parent chain (32 levels up at most) that the tree
+// does not hold, each counted once.
 // The form is refused the same way when its names cost too much to read.
 // PDFium reads the full name of every field it loads, each /T along /Parent
 // put in front of the name so far, so a /T is copied once for each level from
 // its dictionary down to the one named. A name costs those bytes (the bytes
 // of each /T times the levels from it down) and 16 a level, and the names of
-// every dictionary of the field tree and every widget the sweep would add
-// may cost 64 MB (67,108,864) in all: fields that share one long /T, or that
-// sit under a long chain of /Parent, pass it.
+// every dictionary of the field tree and every dictionary the sweep would
+// add may cost 64 MB (67,108,864) in all: fields that share one long /T, or
+// that sit under a long chain of /Parent, pass it. PDFium also keeps the
+// names, as text of 4 bytes a character, so one full name may hold at most
+// 64 KB (65,536 bytes) of /T and all of them 8 MB (8,388,608) between them;
+// names in real files are under 1 KB.
 //
 // "truncated": a cap cut the report short. At most 50,000 fields and 50,000
 // /CO entries; the fields take at most half the report, charged as they are
