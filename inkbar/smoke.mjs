@@ -8083,25 +8083,25 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     const listed = await held('2,000 items to objects that are no page, under a root of 1,000,000 kids', wide, outline, 64)
     assert.deepEqual([listed.truncated, listed.items.length], [false, 2000])
     assert.ok(listed.items.every((item) => item.dest.page === -1))
-    // A tree 22 deep whose every node lists the next twice has 2,097,152
+    // A tree 23 deep whose every node lists the next twice has 4,194,304
     // paths to its one page. The walk stops at its allowance: what it had not
     // found is -1 and the report says "truncated".
     const twice = (items) =>
       buildPdf([
-        '<< /Type /Catalog /Pages 2 0 R /Outlines 24 0 R /Dests << /here [24 0 R /Fit] /page [23 0 R /Fit] >> >>',
-        ...Array.from({ length: 21 }, (_, i) => `<< /Type /Pages /Count 1000 /Kids [${3 + i} 0 R ${3 + i} 0 R] >>`),
+        '<< /Type /Catalog /Pages 2 0 R /Outlines 25 0 R /Dests << /here [25 0 R /Fit] /page [24 0 R /Fit] >> >>',
+        ...Array.from({ length: 22 }, (_, i) => `<< /Type /Pages /Count 1000 /Kids [${3 + i} 0 R ${3 + i} 0 R] >>`),
         page,
         ...items,
       ])
-    assert.ok(twice(going(24, 25, 20, (i) => 25 + i)).length < 8 * 1024)
-    const doubled = await held('20 items to objects that are no page, under a tree that doubles 21 times', twice(going(24, 25, 20, (i) => 25 + i)), outline, 96)
+    assert.ok(twice(going(25, 26, 20, (i) => 26 + i)).length < 8 * 1024)
+    const doubled = await held('20 items to objects that are no page, under a tree that doubles 22 times', twice(going(25, 26, 20, (i) => 26 + i)), outline, 96)
     assert.deepEqual([doubled.truncated, doubled.items.length], [true, 20])
     assert.ok(doubled.items.every((item) => item.dest.page === -1))
     // The page itself is found, first, at 0, and a named destination's one
     // lookup is bounded the same way.
-    const found = await held('an item to the page of a tree that doubles 21 times', twice(going(24, 25, 1, () => 23)), outline, 96)
+    const found = await held('an item to the page of a tree that doubles 22 times', twice(going(25, 26, 1, () => 24)), outline, 96)
     assert.deepEqual([found.truncated, found.items[0].dest.page], [false, 0])
-    await withFreshModule(twice(going(24, 25, 1, () => 23)), [], (fresh, doc) => {
+    await withFreshModule(twice(going(25, 26, 1, () => 24)), [], (fresh, doc) => {
       const started = Date.now()
       const read = (name) => {
         const bytes = Buffer.from(name, 'latin1')
@@ -8115,7 +8115,7 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       }
       assert.deepEqual([read('here').page, read('page').page], [-1, 0])
       const took = Date.now() - started
-      if (process.env.SMOKE_TIMINGS) console.log(`two named destinations under a tree that doubles 21 times: ${took} ms`)
+      if (process.env.SMOKE_TIMINGS) console.log(`two named destinations under a tree that doubles 22 times: ${took} ms`)
       assert.ok(took < 2000, `two named destinations took ${took} ms`)
     })
     // An honest tree of 16,384 pages under 128 nodes, with 16,384 items to
@@ -8157,34 +8157,56 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       assert.ok(took < 3000, `the links of 200 pages took ${took} ms`)
     })
 
-    // The table gives the index CPDF_Document::GetPageIndex() gives on a
-    // document just opened. |nodes| are the page tree's objects from 2, and
-    // |want| the page each object from 2 is found at.
+    // The table gives each object the first index at which FPDF_LoadPage
+    // serves it. |nodes| are the page tree's objects from 2, and |want| the
+    // page each object from 2 is found at. The pages are loaded too, in
+    // order, each /MediaBox as wide as the page's object number.
     const indexed = (label, nodes, want) => {
       const first = 2 + nodes.length
-      const report = timed(label, buildPdf([`<< /Type /Catalog /Pages 2 0 R /Outlines ${first} 0 R >>`, ...nodes, ...going(first, first + 1, nodes.length, (i) => 2 + i)]), outline)
+      const pdf = buildPdf([`<< /Type /Catalog /Pages 2 0 R /Outlines ${first} 0 R >>`, ...nodes, ...going(first, first + 1, nodes.length, (i) => 2 + i)])
+      const report = timed(label, pdf, outline)
       assert.deepEqual([report.truncated, report.items.map((item) => item.dest.page)], [false, want], label)
+      withPdf(pdf, (doc) => {
+        const served = want.map(() => -1)
+        for (let i = 0; i < m._FPDF_GetPageCount(doc); i++) {
+          const loaded = m._FPDF_LoadPage(doc, i)
+          if (!loaded) continue
+          const number = Math.round(m._FPDF_GetPageWidthF(loaded))
+          m._FPDF_ClosePage(loaded)
+          if (served[number - 2] === -1) served[number - 2] = i
+        }
+        assert.deepEqual(served, want, `${label}, as the pages are served`)
+      })
     }
-    // Two levels: a node whose /Count is the length of its /Kids gives each
-    // kid its place, and a node is no page.
+    const sized = (number) => `<< /Type /Page /MediaBox [0 0 ${number} 9] >>`
+    // Two levels: a node is no page.
     indexed(
       'the pages of a tree of two levels',
-      ['<< /Type /Pages /Count 4 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 2 /Kids [4 0 R 5 0 R] >>', page, page, '<< /Type /Pages /Count 2 /Kids [7 0 R 8 0 R] >>', page, page],
+      ['<< /Type /Pages /Count 4 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 2 /Kids [4 0 R 5 0 R] >>', sized(4), sized(5), '<< /Type /Pages /Count 2 /Kids [7 0 R 8 0 R] >>', sized(7), sized(8)],
       [-1, -1, 0, 1, -1, 2, 3],
     )
-    // A node listed by a parent whose /Count is the length of its /Kids has
-    // its place there, as PDFium gives it.
-    indexed('a node among pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 6 0 R] >>', page, '<< /Type /Pages /Count 1 /Kids [5 0 R] >>', page, page], [-1, 0, 1, 1, 2])
+    // A node among pages is no page, though its /Count is the length of
+    // its parent's /Kids.
+    indexed('a node among pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 6 0 R] >>', sized(3), '<< /Type /Pages /Count 1 /Kids [5 0 R] >>', sized(5), sized(6)], [-1, 0, -1, 1, 2])
     // A page listed twice is found at its first place.
-    indexed('a page listed twice', ['<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 3 0 R] >>', page, page], [-1, 0, 1])
+    indexed('a page listed twice', ['<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 3 0 R] >>', sized(3), sized(4)], [-1, 0, 1])
+    // And a node listed twice serves its pages twice.
+    indexed('a node listed twice', ['<< /Type /Pages /Count 3 /Kids [3 0 R 3 0 R 5 0 R] >>', '<< /Type /Pages /Count 1 /Kids [4 0 R] >>', sized(4), sized(5)], [-1, -1, 0, 2])
     // A root /Count above the tree's pages: the pages keep their places.
-    indexed('a count above the pages', ['<< /Type /Pages /Count 5 /Kids [3 0 R 4 0 R 5 0 R] >>', page, page, page], [-1, 0, 1, 2])
+    indexed('a count above the pages', ['<< /Type /Pages /Count 5 /Kids [3 0 R 4 0 R 5 0 R] >>', sized(3), sized(4), sized(5)], [-1, 0, 1, 2])
     // A root /Count below them: a place that is no page of the document is
     // -1.
-    indexed('a count below the pages', ['<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R 5 0 R] >>', page, page, page], [-1, 0, 1, -1])
-    // A node whose /Count is 0 is passed over with its pages, so the page
-    // after it takes the first index.
-    indexed('a node that counts no pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 0 /Kids [4 0 R 5 0 R] >>', page, page, page], [-1, -1, -1, -1, 0])
+    indexed('a count below the pages', ['<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R 5 0 R] >>', sized(3), sized(4), sized(5)], [-1, 0, 1, -1])
+    // A /Count inside the tree is not read: one of 0, one too large and one
+    // below zero leave the pages where they are served.
+    indexed('a node that counts no pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 0 /Kids [4 0 R 5 0 R] >>', sized(4), sized(5), sized(6)], [-1, -1, 0, 1, 2])
+    indexed('a node that counts too many pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 9 /Kids [4 0 R 5 0 R] >>', sized(4), sized(5), sized(6)], [-1, -1, 0, 1, 2])
+    indexed('a node that counts below zero', ['<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count -1 /Kids [4 0 R 5 0 R] >>', sized(4), sized(5), sized(6)], [-1, -1, 0, 1, 2])
+    // An entry of /Kids that is no dictionary takes an index, and a page
+    // with no /Type is a page.
+    indexed('an entry that is no dictionary', ['<< /Type /Pages /Count 3 /Kids [3 0 R null 4 0 R] >>', sized(3), '<< /MediaBox [0 0 4 9] >>'], [-1, 0, 2])
+    // A node listed in its own /Kids is passed over there.
+    indexed('a node among its own kids', ['<< /Type /Pages /Count 2 /Kids [3 0 R 2 0 R 4 0 R] >>', sized(3), sized(4)], [-1, 0, 1])
     // A destination whose page is a direct dictionary names no object.
     const direct = timed('a destination to a direct dictionary', buildPdf([...head('/Annots [4 0 R]'), '<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [<< /Type /Page >> /Fit] >>']), links)
     assert.deepEqual([direct.truncated, direct.links[0].dest.page], [undefined, -1])
@@ -8242,9 +8264,30 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     )
   }
   {
+    // PDFium finds a field's place in its tree of names by the name, not by
+    // comparing it with every field before it: 16,000 names of 1 KB that
+    // differ only at the end, and 49,000 fields that are widgets of a page.
+    const prefixed = compressedPdf([
+      ...head('', '/AcroForm 4 0 R'),
+      `<< /Fields [${refs(5, 16000)}] >>`,
+      ...Array.from({ length: 16000 }, (_, i) => `<< /FT /Tx /T (${'a'.repeat(1016)}${String(i).padStart(8, '0')}) >>`),
+    ])
+    assert.ok(prefixed.length < 512 * 1024, `${prefixed.length} bytes`)
+    const alike = await held('16,000 fields whose names of 1 KB differ at the end', prefixed, form, 192, 2500)
+    assert.deepEqual([alike.tooLarge, alike.fields[0].name.length, alike.fields[0].name.slice(-8), alike.fields[1].name.slice(-8)], [false, 1024, '00000000', '00000001'])
+    const crowd = await held(
+      '49,000 fields that are widgets of a page',
+      compressedPdf([...head(`/Annots [${refs(5, 49000)}]`, '/AcroForm 4 0 R'), `<< /Fields [${refs(5, 49000)}] >>`, ...Array.from({ length: 49000 }, (_, i) => `<< ${widget} /FT /Tx /T (field number ${i}) >>`)]),
+      form,
+      192,
+      2500,
+    )
+    assert.deepEqual([crowd.tooLarge, crowd.fields[0].name, crowd.fields[1].name], [false, 'field number 0', 'field number 1'])
+  }
+  {
     // /CO finds each entry's field by its name in a table of the names
     // written, so 50,000 entries cost little beside loading the form's
-    // 20,000 fields: under a second more than the same form with two.
+    // 20,000 fields: under 1.4 times the same form with two.
     const ordered = (count, entries) =>
       compressedPdf([...head('', '/AcroForm 4 0 R'), `<< /Fields [${refs(5, count)}] /CO [${entries}] >>`, ...Array.from({ length: count }, (_, i) => `<< ${widget} /FT /Tx /T (f${i}) >>`)])
     const spent = async (entries) => {
@@ -8259,10 +8302,15 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       return [cutEntryLast(JSON.parse(text)), took]
     }
     // The entries name the last field, and one the report wrote.
-    const [one, base] = await spent('20004 0 R 3004 0 R')
-    const [most, took] = await spent('20004 0 R 3004 0 R '.repeat(25000))
+    // The quickest of three runs of each.
+    const quickest = async (entries) => {
+      const runs = [await spent(entries), await spent(entries), await spent(entries)]
+      return [runs[0][0], Math.min(...runs.map(([, ms]) => ms))]
+    }
+    const [one, base] = await quickest('20004 0 R 3004 0 R')
+    const [most, took] = await quickest('20004 0 R 3004 0 R '.repeat(25000))
     if (process.env.SMOKE_TIMINGS) console.log(`20,000 fields with two /CO entries: ${base} ms, with 50,000: ${took} ms`)
-    assert.ok(took < base + 1000, `50,000 /CO entries took ${took - base} ms`)
+    assert.ok(took < base * 1.4, `50,000 /CO entries took ${took} ms, two ${base} ms`)
     const last = one.fields.findIndex((field) => field.name === 'f19999')
     assert.deepEqual([one.calculationOrder, most.calculationOrder.length], [[last, 2999], 50000])
     assert.ok(most.calculationOrder.every((entry, i) => entry === (i % 2 ? 2999 : last)))
