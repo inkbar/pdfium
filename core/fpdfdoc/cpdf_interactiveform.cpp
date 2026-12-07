@@ -886,10 +886,15 @@ RetainPtr<const CPDF_Dictionary> CPDF_InteractiveForm::ResolveCurrentDict(
 }
 
 // Inkbar: whether |object| has not been walked from |level| or a shallower
-// one yet; records |level| when so.
+// one yet; records |level| when so. |*first| says whether it had not been
+// walked at all.
 bool CPDF_InteractiveForm::WalkFrom(RetainPtr<const CPDF_Object> object,
-                                    int level) {
+                                    int level,
+                                    bool* first) {
   auto [it, inserted] = loaded_fields_.try_emplace(std::move(object), level);
+  if (first) {
+    *first = inserted;
+  }
   if (inserted) {
     return true;
   }
@@ -910,7 +915,11 @@ void CPDF_InteractiveForm::LoadField(
   // whose nodes list each other more than once doubled the work at every
   // level down to kMaxRecursion, and fields sharing one /Kids array walked it
   // once each. Walking again from a shallower level reaches what a walk
-  // cut off at kMaxRecursion missed, as upstream does.
+  // cut off at kMaxRecursion missed, as upstream does. A walk again adds no
+  // field: a dictionary is added as a terminal field on its first walk only.
+  // Adding it again reads its full name and finds the field and its controls
+  // already there, and fields under a long /Parent chain that many walks
+  // reach cost that read 33 times each.
   auto load = [this](auto& self,
                               RetainPtr<const CPDF_Dictionary> field_dict,
                               int nLevel) -> void {
@@ -924,7 +933,8 @@ void CPDF_InteractiveForm::LoadField(
     // promotions win over frozen base instances reached through base-held
     // references.
     field_dict = ResolveCurrentDict(std::move(field_dict));
-    if (!WalkFrom(field_dict, nLevel)) {
+    bool first = false;
+    if (!WalkFrom(field_dict, nLevel, &first)) {
       return;
     }
 
@@ -933,7 +943,9 @@ void CPDF_InteractiveForm::LoadField(
     RetainPtr<const CPDF_Array> kids =
         field_dict->GetArrayFor(pdfium::form_fields::kKids);
     if (!kids) {
-      AddTerminalField(std::move(field_dict));
+      if (first) {
+        AddTerminalField(std::move(field_dict));
+      }
       return;
     }
 
@@ -944,7 +956,9 @@ void CPDF_InteractiveForm::LoadField(
 
     if (!pFirstKid->KeyExist(pdfium::form_fields::kT) &&
         !pFirstKid->KeyExist(pdfium::form_fields::kKids)) {
-      AddTerminalField(std::move(field_dict));
+      if (first) {
+        AddTerminalField(std::move(field_dict));
+      }
       return;
     }
     if (!WalkFrom(kids, nLevel)) {

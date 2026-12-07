@@ -131,7 +131,9 @@ class CPDF_InteractiveForm {
   // EmbedPDF(reads-dont-write): loading the form walks const dictionaries.
   void LoadField(RetainPtr<const CPDF_Dictionary> field_dict, int nLevel);
   // Inkbar: see |loaded_fields_|.
-  bool WalkFrom(RetainPtr<const CPDF_Object> object, int level);
+  bool WalkFrom(RetainPtr<const CPDF_Object> object,
+                int level,
+                bool* first = nullptr);
   void AddTerminalField(RetainPtr<const CPDF_Dictionary> field_dict);
   CPDF_FormControl* AddControl(CPDF_FormField* field,
                                RetainPtr<CPDF_Dictionary> widget_dict);
