@@ -8034,37 +8034,27 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     assert.deepEqual([over.truncated, over.annots, over.links], [true, [], []])
   }
   {
-    // A page tree that claims 1,000,000 pages has a page list that long,
-    // which PDFium reads to the end for an object that is no page. A
-    // destination's page is looked up once a report, and a lookup is
-    // charged the page count: 268 fit the allowance.
+// A destination's page comes from a table of the page tree made once a
+    // document, not from PDFium's lookup, which reads its page list (as
+    // long as the root /Count says) and then the whole tree, with no
+    // visited set, for each object that is no page.
     const claimed = (page, catalog, rest) =>
       compressedPdf([`<< /Type /Catalog /Pages 2 0 R ${catalog} >>`, '<< /Type /Pages /Kids [3 0 R] /Count 1000000 >>', `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] ${page} >>`, ...rest])
     const repeated = timed('30,000 uses of a link to an object that is no page', claimed(`/Annots [${'4 0 R '.repeat(30000)}]`, '', ['<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [1 0 R /Fit] >>']), links)
     assert.deepEqual([repeated.truncated, repeated.links.length], [undefined, 30000])
     assert.ok(repeated.links.every((entry) => entry.dest.page === -1 && entry.dest.pageKind === 'ref'))
     const distinct = timed(
-      '1,000 links, each to another object that is no page',
+      '30,000 links, each to another object that is no page',
       claimed(
-        `/Annots [${refs(4, 1000)}]`,
+        `/Annots [${refs(4, 30000)}]`,
         '',
-        Array.from({ length: 1000 }, (_, i) => `<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [${4 + i} 0 R /Fit] >>`),
+        Array.from({ length: 30000 }, (_, i) => `<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [${4 + i} 0 R /Fit] >>`),
       ),
       links,
     )
-    assert.deepEqual([distinct.truncated, distinct.links.length], [true, 1000])
+    assert.deepEqual([distinct.truncated, distinct.links.length], [undefined, 30000])
     assert.ok(distinct.links.every((entry) => entry.dest.page === -1))
-    const items = timed(
-      '20,000 outline items to an object that is no page',
-      claimed('', '/Outlines 4 0 R', [
-        '<< /Type /Outlines /First 5 0 R /Last 20004 0 R /Count 20000 >>',
-        ...Array.from({ length: 20000 }, (_, i) => `<< /Title (t) /Dest [1 0 R /Fit] /Parent 4 0 R${i + 1 < 20000 ? ` /Next ${6 + i} 0 R` : ''} >>`),
-      ]),
-      outline,
-    )
-    assert.deepEqual([items.truncated, items.items.length, items.items[19999].dest.page], [false, 20000, -1])
-    // The form report's GoTo actions: the widget whose page was not looked
-    // up says "truncated".
+    // The form report's GoTo actions.
     const buttons = timed(
       '300 buttons, each going to another object that is no page',
       claimed(`/Annots [${refs(5, 300)}]`, '/AcroForm 4 0 R', [
@@ -8073,11 +8063,211 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       ]),
       form,
     )
-    const cutAt = Object.fromEntries(buttons.fields.map((field) => [field.name, field.widgets[0].truncated === true]))
-    assert.deepEqual([buttons.truncated, buttons.fields.length, cutAt.b267, cutAt.b268, cutAt.b299], [true, 300, false, true, true])
+    assert.deepEqual([buttons.truncated, buttons.fields.length], [false, 300])
+    assert.ok(buttons.fields.every((field) => field.widgets[0].truncated === undefined && field.widgets[0].action.destination.page === -1))
     // The real page is found, however long the list claims to be.
     const real = timed('a link to the page of a tree that claims 1,000,000', claimed('/Annots [4 0 R]', '', ['<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [3 0 R /Fit] >>']), links)
     assert.deepEqual([real.truncated, real.links[0].dest.page], [undefined, 0])
+
+    // An outline of |count| items from object |first| under object |parent|,
+    // each going to the object target(i) names.
+    const going = (parent, first, count, target) => [
+      `<< /Type /Outlines /First ${first} 0 R /Last ${first + count - 1} 0 R >>`,
+      ...Array.from({ length: count }, (_, i) => `<< /Title (t) /Parent ${parent} 0 R /Dest [${target(i)} 0 R /Fit]${i + 1 < count ? ` /Next ${first + i + 1} 0 R` : ''} >>`),
+    ]
+    const page = '<< /Type /Page /MediaBox [0 0 200 200] >>'
+    // A root that lists one page 1,000,000 times and counts it once: 2,000
+    // items that each name themselves cost one walk of the list.
+    const wide = compressedPdf(['<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>', `<< /Type /Pages /Count 1 /Kids [${'3 0 R '.repeat(1000000)}] >>`, page, ...going(4, 5, 2000, (i) => 5 + i)])
+    assert.ok(wide.length < 64 * 1024, `${wide.length} bytes`)
+    const listed = await held('2,000 items to objects that are no page, under a root of 1,000,000 kids', wide, outline, 64)
+    assert.deepEqual([listed.truncated, listed.items.length], [false, 2000])
+    assert.ok(listed.items.every((item) => item.dest.page === -1))
+    // A tree 22 deep whose every node lists the next twice has 2,097,152
+    // paths to its one page. The walk stops at its allowance: what it had not
+    // found is -1 and the report says "truncated".
+    const twice = (items) =>
+      buildPdf([
+        '<< /Type /Catalog /Pages 2 0 R /Outlines 24 0 R /Dests << /here [24 0 R /Fit] /page [23 0 R /Fit] >> >>',
+        ...Array.from({ length: 21 }, (_, i) => `<< /Type /Pages /Count 1000 /Kids [${3 + i} 0 R ${3 + i} 0 R] >>`),
+        page,
+        ...items,
+      ])
+    assert.ok(twice(going(24, 25, 20, (i) => 25 + i)).length < 8 * 1024)
+    const doubled = await held('20 items to objects that are no page, under a tree that doubles 21 times', twice(going(24, 25, 20, (i) => 25 + i)), outline, 96)
+    assert.deepEqual([doubled.truncated, doubled.items.length], [true, 20])
+    assert.ok(doubled.items.every((item) => item.dest.page === -1))
+    // The page itself is found, first, at 0, and a named destination's one
+    // lookup is bounded the same way.
+    const found = await held('an item to the page of a tree that doubles 21 times', twice(going(24, 25, 1, () => 23)), outline, 96)
+    assert.deepEqual([found.truncated, found.items[0].dest.page], [false, 0])
+    await withFreshModule(twice(going(24, 25, 1, () => 23)), [], (fresh, doc) => {
+      const started = Date.now()
+      const read = (name) => {
+        const bytes = Buffer.from(name, 'latin1')
+        const ptr = fresh._malloc(bytes.length)
+        fresh.HEAPU8.set(bytes, ptr)
+        const json = fresh._INK_Dest_Named(doc, ptr, bytes.length)
+        fresh._free(ptr)
+        const text = cString(json, fresh)
+        fresh._INK_Json_Free(json)
+        return JSON.parse(text)
+      }
+      assert.deepEqual([read('here').page, read('page').page], [-1, 0])
+      const took = Date.now() - started
+      if (process.env.SMOKE_TIMINGS) console.log(`two named destinations under a tree that doubles 21 times: ${took} ms`)
+      assert.ok(took < 2000, `two named destinations took ${took} ms`)
+    })
+    // An honest tree of 16,384 pages under 128 nodes, with 16,384 items to
+    // objects that are no page and one to each node's last page.
+    const firstPage = 3 + 128
+    const firstItem = firstPage + 16384 + 1
+    const balanced = compressedPdf([
+      `<< /Type /Catalog /Pages 2 0 R /Outlines ${firstItem - 1} 0 R >>`,
+      `<< /Type /Pages /Count 16384 /Kids [${refs(3, 128)}] >>`,
+      ...Array.from({ length: 128 }, (_, node) => `<< /Type /Pages /Parent 2 0 R /Count 128 /Kids [${refs(firstPage + node * 128, 128)}] >>`),
+      ...Array.from({ length: 16384 }, (_, i) => `<< /Type /Page /Parent ${3 + Math.floor(i / 128)} 0 R /MediaBox [0 0 200 200] >>`),
+      ...going(firstItem - 1, firstItem, 16384 + 128, (i) => (i < 16384 ? firstItem + i : firstPage + (i - 16384) * 128 + 127)),
+    ])
+    const honest = await held('16,512 items under an honest tree of 16,384 pages', balanced, outline, 96)
+    assert.deepEqual([honest.truncated, honest.items.length], [false, 16512])
+    assert.ok(honest.items.slice(0, 16384).every((item) => item.dest.page === -1))
+    assert.deepEqual(
+      honest.items.slice(16384).map((item) => item.dest.page),
+      Array.from({ length: 128 }, (_, node) => node * 128 + 127),
+    )
+    // A viewer reads links page by page: 200 pages of 300 links, each to
+    // another object that is no page, under a root that claims 1,000,000.
+    const firstLink = 3 + 200
+    const paged = compressedPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      `<< /Type /Pages /Count 1000000 /Kids [${refs(3, 200)}] >>`,
+      ...Array.from({ length: 200 }, (_, i) => `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [${refs(firstLink + i * 300, 300)}] >>`),
+      ...Array.from({ length: 60000 }, (_, i) => `<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [${firstLink + i} 0 R /Fit] >>`),
+    ])
+    withPdf(paged, (doc) => {
+      const started = Date.now()
+      for (let i = 0; i < 200; i++) {
+        const report = takeJson(m._INK_Links_Page(doc, i))
+        assert.deepEqual([report.truncated, report.links.length], [undefined, 300], `page ${i}`)
+        assert.ok(report.links.every((entry) => entry.dest.page === -1))
+      }
+      const took = Date.now() - started
+      if (process.env.SMOKE_TIMINGS) console.log(`the links of 200 pages under a root that claims 1,000,000: ${took} ms`)
+      assert.ok(took < 3000, `the links of 200 pages took ${took} ms`)
+    })
+
+    // The table gives the index CPDF_Document::GetPageIndex() gives on a
+    // document just opened. |nodes| are the page tree's objects from 2, and
+    // |want| the page each object from 2 is found at.
+    const indexed = (label, nodes, want) => {
+      const first = 2 + nodes.length
+      const report = timed(label, buildPdf([`<< /Type /Catalog /Pages 2 0 R /Outlines ${first} 0 R >>`, ...nodes, ...going(first, first + 1, nodes.length, (i) => 2 + i)]), outline)
+      assert.deepEqual([report.truncated, report.items.map((item) => item.dest.page)], [false, want], label)
+    }
+    // Two levels: a node whose /Count is the length of its /Kids gives each
+    // kid its place, and a node is no page.
+    indexed(
+      'the pages of a tree of two levels',
+      ['<< /Type /Pages /Count 4 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 2 /Kids [4 0 R 5 0 R] >>', page, page, '<< /Type /Pages /Count 2 /Kids [7 0 R 8 0 R] >>', page, page],
+      [-1, -1, 0, 1, -1, 2, 3],
+    )
+    // A node listed by a parent whose /Count is the length of its /Kids has
+    // its place there, as PDFium gives it.
+    indexed('a node among pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 6 0 R] >>', page, '<< /Type /Pages /Count 1 /Kids [5 0 R] >>', page, page], [-1, 0, 1, 1, 2])
+    // A page listed twice is found at its first place.
+    indexed('a page listed twice', ['<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 3 0 R] >>', page, page], [-1, 0, 1])
+    // A root /Count above the tree's pages: the pages keep their places.
+    indexed('a count above the pages', ['<< /Type /Pages /Count 5 /Kids [3 0 R 4 0 R 5 0 R] >>', page, page, page], [-1, 0, 1, 2])
+    // A root /Count below them: a place that is no page of the document is
+    // -1.
+    indexed('a count below the pages', ['<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R 5 0 R] >>', page, page, page], [-1, 0, 1, -1])
+    // A node whose /Count is 0 is passed over with its pages, so the page
+    // after it takes the first index.
+    indexed('a node that counts no pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 0 /Kids [4 0 R 5 0 R] >>', page, page, page], [-1, -1, -1, -1, 0])
+    // A destination whose page is a direct dictionary names no object.
+    const direct = timed('a destination to a direct dictionary', buildPdf([...head('/Annots [4 0 R]'), '<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [<< /Type /Page >> /Fit] >>']), links)
+    assert.deepEqual([direct.truncated, direct.links[0].dest.page], [undefined, -1])
+  }
+  {
+    // PDFium adds a field once, however many walks of its form reach it.
+    // /Fields lists 32 chains, 32 deep down to 1, that all end in one /Kids
+    // array of 1,500 fields under a /Parent chain of 1,500 dictionaries
+    // with no /T, so each name is read through 1,501 levels.
+    const bodies = [...head('', '/AcroForm 4 0 R'), '', '']
+    const add = (body) => bodies.push(body)
+    const parents = Array.from({ length: 1500 }, () => add(''))
+    parents.forEach((number, i) => {
+      bodies[number - 1] = `<< ${i + 1 < 1500 ? `/Parent ${parents[i + 1]} 0 R` : ''} >>`
+    })
+    const fields = Array.from({ length: 1500 }, (_, i) => add(`<< ${widget} /FT /Tx /T (f${i}) /Parent ${parents[0]} 0 R >>`))
+    bodies[4] = `[${fields.map((number) => `${number} 0 R`).join(' ')}]`
+    const tops = []
+    for (let depth = 32; depth >= 1; depth--) {
+      let kids = '/Kids 5 0 R'
+      let top = 0
+      for (let level = 0; level < depth; level++) {
+        top = add(`<< ${kids} >>`)
+        kids = `/Kids [${top} 0 R]`
+      }
+      tops.push(top)
+    }
+    bodies[3] = `<< /Fields [${tops.map((number) => `${number} 0 R`).join(' ')}] >>`
+    const chains = compressedPdf(bodies)
+    assert.ok(chains.length < 64 * 1024, `${chains.length} bytes`)
+    const reached = await held('1,500 fields under 1,500 parents, reached by 32 walks', chains, form, 64, 3000)
+    assert.deepEqual([reached.tooLarge, reached.fields.length, reached.fields[0].name, reached.fields[1499].name], [false, 1500, 'f0', 'f1499'])
+    // A field two paths reach is added once, at its first place, with its
+    // widgets once.
+    const shared = timed(
+      'a field that two paths reach',
+      buildPdf([
+        ...head('/Annots [9 0 R 10 0 R]', '/AcroForm 4 0 R'),
+        '<< /Fields [5 0 R 6 0 R 7 0 R] >>',
+        '<< /T (a) /Kids [6 0 R] >>',
+        '<< /T (b) /Kids [8 0 R] >>',
+        `<< ${widget} /FT /Tx /T (c) >>`,
+        '<< /FT /Tx /T (d) /Kids [9 0 R 10 0 R] >>',
+        `<< ${widget} /Parent 8 0 R >>`,
+        `<< ${widget} /Parent 8 0 R >>`,
+      ]),
+      form,
+    )
+    assert.deepEqual(
+      shared.fields.map((field) => [field.name, field.widgets.length]),
+      [
+        ['d', 2],
+        ['c', 1],
+      ],
+    )
+  }
+  {
+    // /CO finds each entry's field by its name in a table of the names
+    // written, so 50,000 entries cost little beside loading the form's
+    // 20,000 fields: under a second more than the same form with two.
+    const ordered = (count, entries) =>
+      compressedPdf([...head('', '/AcroForm 4 0 R'), `<< /Fields [${refs(5, count)}] /CO [${entries}] >>`, ...Array.from({ length: count }, (_, i) => `<< ${widget} /FT /Tx /T (f${i}) >>`)])
+    const spent = async (entries) => {
+      const [text, took] = await withFreshModule(ordered(20000, entries), [], (fresh, doc) => {
+        const started = Date.now()
+        const ptr = fresh._INK_Form(doc)
+        const ended = Date.now()
+        const json = cString(ptr, fresh)
+        fresh._INK_Json_Free(ptr)
+        return [json, ended - started]
+      })
+      return [cutEntryLast(JSON.parse(text)), took]
+    }
+    // The entries name the last field, and one the report wrote.
+    const [one, base] = await spent('20004 0 R 3004 0 R')
+    const [most, took] = await spent('20004 0 R 3004 0 R '.repeat(25000))
+    if (process.env.SMOKE_TIMINGS) console.log(`20,000 fields with two /CO entries: ${base} ms, with 50,000: ${took} ms`)
+    assert.ok(took < base + 1000, `50,000 /CO entries took ${took - base} ms`)
+    const last = one.fields.findIndex((field) => field.name === 'f19999')
+    assert.deepEqual([one.calculationOrder, most.calculationOrder.length], [[last, 2999], 50000])
+    assert.ok(most.calculationOrder.every((entry, i) => entry === (i % 2 ? 2999 : last)))
+    const some = timed('/CO entries naming three of 300 fields', ordered(300, '304 0 R 5 0 R 154 0 R 1 0 R'), form)
+    assert.deepEqual(some.calculationOrder, [299, 0, 149, -1])
   }
   {
     // What the page sweep adds to a form: /Fields is empty and one page
@@ -8116,10 +8306,10 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
       const report = timed(`a name of ${bytes} bytes`, named(1, bytes), form)
       assert.deepEqual([report.tooLarge, report.fields.length, report.fields[0]?.name.length], [tooLarge, tooLarge ? 0 : 1, tooLarge ? undefined : 65536], `${bytes} bytes`)
     }
-    // All the names may hold 8 MB: 128 of 64 KB do, 129 do not.
+    // All the names may hold 16 MB: 256 of 64 KB do, 257 do not.
     for (const [count, tooLarge] of [
-      [128, false],
-      [129, true],
+      [256, false],
+      [257, true],
     ]) {
       const report = timed(`${count} names of 64 KB`, named(count, 65536), form)
       assert.deepEqual([report.tooLarge, report.fields.length], [tooLarge, tooLarge ? 0 : 1], `${count} names`)
