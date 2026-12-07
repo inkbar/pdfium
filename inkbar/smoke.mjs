@@ -8448,6 +8448,41 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   }
 }
 
+// A redaction that removes a widget takes it out of its field, and each
+// field it leaves empty out of its parent: up /Parent, which a file can
+// make a loop (the changes outside inkbar/ in the README).
+{
+  const widget = (parent) => `<< /Type /Annot /Subtype /Widget /Rect [0 0 10 10] ${parent} >>`
+  const formOf = (fields, objects) =>
+    buildPdf([
+      `<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [${fields}] >> >>`,
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>',
+      ...objects,
+    ])
+  for (const [label, pdf] of [
+    // The widget's /Parent chain comes back to the widget.
+    ['a widget whose parents loop', formOf('6 0 R', [widget('/Parent 5 0 R'), '<< /T (a.b) /Parent 6 0 R >>', '<< /T (a) /FT /Btn /Parent 4 0 R >>'])],
+    ['a widget that is its own parent', formOf('4 0 R', [widget('/FT /Tx /T (self) /Parent 4 0 R')])],
+    ['two parents that loop above a widget', formOf('5 0 R', [widget('/Parent 5 0 R'), '<< /T (a) /FT /Tx /Parent 6 0 R >>', '<< /T (b) /Parent 5 0 R >>'])],
+    // A chain that ends: the widget's field and its parent are left empty.
+    ['a widget under two parents', formOf('6 0 R', [widget('/Parent 5 0 R'), '<< /T (b) /FT /Tx /Parent 6 0 R /Kids [4 0 R] >>', '<< /T (a) /Kids [5 0 R] >>'])],
+  ]) {
+    const started = Date.now()
+    const { result, bytes } = tryApplyMarks(pdf, [[0, 0, 10, 10]])
+    const took = Date.now() - started
+    if (process.env.SMOKE_TIMINGS) console.log(`${label}, redacted: ${took} ms`)
+    assert.ok(took < 2000, `${label} took ${took} ms`)
+    assert.ok(result >= 0, `${label}: the redaction gave ${result}`)
+    withDoc(bytes, (doc) => {
+      const { annots } = takeJson(m._INK_Annots_Page(doc, 0))
+      assert.ok(annots.every((annot) => annot.subtype !== 'Widget'), `${label}: the widget is still on the page`)
+      const form = takeJson(m._INK_Form(doc))
+      assert.deepEqual([form.fields, form.fieldsRoot], [[], []], `${label}: the form still lists a field`)
+    })
+  }
+}
+
 m._INK_Destroy()
 // SMOKE_OUT, SMOKE_FORM_OUT and SMOKE_IMAGE_OUT name files to receive the saved
 // documents, for qpdf --check: the appearance document, the text box, border
