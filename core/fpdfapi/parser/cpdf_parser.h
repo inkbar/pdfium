@@ -289,6 +289,11 @@ class CPDF_Parser {
   // All indirect object numbers that are being parsed.
   std::set<uint32_t> parsing_obj_nums_;
 
+  // Inkbar(failed-parse): the objects ParseIndirectObject() found nothing
+  // for at the position the table gives, each with that position. Upstream
+  // reads such an object again from the file every time it is asked for.
+  std::map<uint32_t, FX_FILESIZE> failed_parses_;
+
   RetainPtr<CPDF_SecurityHandler> security_handler_;
 
   // EmbedPDF(signatures): see GetCrossRefSections() / GetCachedTrailerEnds().
