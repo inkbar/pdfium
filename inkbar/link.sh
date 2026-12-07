@@ -43,9 +43,12 @@ for source in appearance redact sanitize inspect render fonts text links report 
   OBJECTS+=("inkbar/out/$source.o")
 done
 
+# The stack size is Emscripten's default, written out so that a toolchain
+# update cannot shrink it: the annotation report follows forms 40 deep and
+# uses about 41 KB of it there.
 em++ -O2 inkbar/out/shim.o "${OBJECTS[@]}" "$LIB" -o inkbar/out/inkbar-pdfium.mjs \
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node \
-  -sALLOW_MEMORY_GROWTH=1 -sFILESYSTEM=0 \
+  -sALLOW_MEMORY_GROWTH=1 -sFILESYSTEM=0 -sSTACK_SIZE=65536 \
   -sEXPORTED_FUNCTIONS=@"$LIST" \
   -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPF32,getValue,setValue,stringToUTF8,lengthBytesUTF8
 

@@ -345,6 +345,8 @@ void CPDF_Form::RebindFormStream(RetainPtr<CPDF_Stream> stream,
   if (reset_parsed_content) {
     ResetParsedContent();
     recursion_state_.parsed_set.clear();
+    // Inkbar(form-budget): a new parse counts from nothing.
+    recursion_state_.nested_forms = 0;
   }
 
   transparency_ = CPDF_Transparency();

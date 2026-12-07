@@ -784,6 +784,8 @@ bool CPDF_Parser::FindAllCrossReferenceTablesAndStream(
 }
 
 bool CPDF_Parser::RebuildCrossRef() {
+  // Inkbar(failed-parse): a new table may give other objects.
+  failed_parses_.clear();
   // EmbedPDF(save-traversal): a rebuilt table starts a new reference index.
   save_reference_index_.Clear();
   // EmbedPDF(signatures): a scanned table has no chain.
@@ -1100,7 +1102,34 @@ uint32_t CPDF_Parser::GetRootObjNum() const {
 // EmbedPDF(save-traversal): a save parses from the loaded bytes without
 // filling the document's caches.
 RetainPtr<CPDF_Object> CPDF_Parser::ParseIndirectObject(uint32_t objnum) {
-  return ParseIndirectObjectInternal(objnum, objects_holder_.Get(), nullptr);
+  // Inkbar(failed-parse): an object in the file that gave nothing gives
+  // nothing again while the table has it at the same position. Remembered
+  // only for a parse that is not inside another (which may fail for being
+  // circular) and that had every byte it read: data that is not yet
+  // available is asked for again.
+  const bool outermost = parsing_obj_nums_.empty();
+  const CPDF_CrossRefTable::ObjectInfo* info =
+      IsValidObjectNumber(objnum) ? cross_ref_table_->GetObjectInfo(objnum)
+                                  : nullptr;
+  const FX_FILESIZE pos =
+      info && info->type == ObjectType::kNormal && info->pos > 0 ? info->pos
+                                                                 : 0;
+  if (pos > 0) {
+    auto failed = failed_parses_.find(objnum);
+    if (failed != failed_parses_.end()) {
+      if (failed->second == pos) {
+        return nullptr;
+      }
+      failed_parses_.erase(failed);
+    }
+  }
+  RetainPtr<CPDF_Object> object =
+      ParseIndirectObjectInternal(objnum, objects_holder_.Get(), nullptr);
+  if (!object && pos > 0 && outermost &&
+      !syntax_->GetValidator()->has_read_problems()) {
+    failed_parses_[objnum] = pos;
+  }
+  return object;
 }
 
 RetainPtr<CPDF_Object> CPDF_Parser::ParseIndirectObjectForSave(
@@ -1436,6 +1465,8 @@ bool CPDF_Parser::LoadLinearizedAllCrossRefStream(
 }
 
 CPDF_Parser::Error CPDF_Parser::LoadLinearizedMainXRefTable() {
+  // Inkbar(failed-parse): the main table may give other objects.
+  failed_parses_.clear();
   const FX_SAFE_FILESIZE prev = GetTrailer()->GetIntegerFor("Prev");
   const FX_FILESIZE main_xref_offset = prev.ValueOrDefault(-1);
   if (main_xref_offset < 0) {

@@ -35,6 +35,11 @@ class CPDF_Form final : public CPDF_PageObjectHolder,
     ~RecursionState();
 
     std::set<const uint8_t*> parsed_set;
+    // Inkbar(form-budget): how many forms painted from inside a form this
+    // parse has started, the forms of every depth together. Past
+    // kMaxNestedForms (cpdf_streamcontentparser.cpp) such a form is left
+    // empty.
+    uint32_t nested_forms = 0;
     // EmbedPDF(page-residency): set when the parse fills a page, and shared
     // by the parses of the forms on it: they count what they add and record
     // the versions of the streams they read

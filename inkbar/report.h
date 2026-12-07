@@ -98,8 +98,12 @@ RetainPtr<const CPDF_Object> EntryFor(const CPDF_Dictionary* dict,
 // PDFDocEncoding (0x7F, 0x9F and 0xAD are undefined there). The text is
 // PDFium's decoding, with language escapes taken out; it is cut after the
 // last character that ends within |limit| written bytes, and hex after
-// |limit| / 2 bytes, and within what |budget| has left. Sets |*cut| when it
-// was cut and leaves it otherwise.
+// |limit| / 2 bytes, and within what |budget| has left. At most the first
+// 2 * |limit| + 4 bytes are read as text, ending between characters and
+// outside a language escape; a longer string is cut there, and is text or
+// hex by what was read. Text that language escapes make shorter than a
+// quarter of the bytes read takes that quarter from |budget|. Sets |*cut|
+// when it was cut and leaves it otherwise.
 void AppendFileText(std::string* out,
                     const ByteString& bytes,
                     size_t limit,

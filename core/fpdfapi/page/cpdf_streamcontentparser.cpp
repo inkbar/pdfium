@@ -79,6 +79,13 @@ bool HaveSamePoints(pdfium::span<const CFX_Path::Point> a,
 
 constexpr int kMaxFormLevel = 40;
 
+// Inkbar(form-budget): the most forms painted from inside another form that
+// one parse of a page, an appearance or a pattern cell reads. The depth
+// limit alone lets forms that each paint the next twice, or one that paints
+// itself twice, reach 2^40 parses. Forms the page's own content paints are
+// not counted: there are as many as the content names.
+constexpr uint32_t kMaxNestedForms = 100000;
+
 constexpr int kSingleCoordinatePair = 1;
 constexpr int kTensorCoordinatePairs = 16;
 constexpr int kCoonsCoordinatePairs = 12;
@@ -941,6 +948,12 @@ bool CPDF_StreamContentParser::ParseDeferredForms(PauseIndicatorIface* pause) {
     std::swap(recursion_state_->parsed_set, next.enclosing);
     if (form->GetParseState() ==
         CPDF_PageObjectHolder::ParseState::kNotParsed) {
+      // Inkbar(form-budget): |parsed_set| holds the content around the form.
+      // Two entries or more mean a form paints it.
+      if (recursion_state_->parsed_set.size() >= 2 &&
+          recursion_state_->nested_forms <= kMaxNestedForms) {
+        ++recursion_state_->nested_forms;
+      }
       form->StartParseContent(next.states.get(), recursion_state_);
     }
     form->ContinueParse(pause);
@@ -1840,7 +1853,12 @@ uint32_t CPDF_StreamContentParser::Parse(
   // Parsing will be done from within |pDataStart|.
   pdfium::span<const uint8_t> pDataStart = pData.subspan(start_offset);
   start_parse_offset_ = start_offset;
+  // Inkbar(form-budget): a form painted from inside a form is left empty
+  // once the parse has started kMaxNestedForms of them, as one past the
+  // depth limit is.
   if (recursion_state_->parsed_set.size() > kMaxFormLevel ||
+      (recursion_state_->parsed_set.size() >= 2 &&
+       recursion_state_->nested_forms > kMaxNestedForms) ||
       pdfium::Contains(recursion_state_->parsed_set, pDataStart.data())) {
     return fxcrt::CollectionSize<uint32_t>(pDataStart);
   }
