@@ -7494,6 +7494,113 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
   }
 }
 
+// Forms that multiply and objects that do not parse, in PDFium's own page
+// parser and object parser (the changes outside inkbar/ in the README).
+{
+  const formDict = (resources) => `/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << ${resources} >>`
+  const pageOf = (page, objects) => buildPdf(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] ${page} >>`, ...objects])
+  const painted = '/Resources << /XObject << /F 5 0 R >> >> /Contents 4 0 R'
+  const twice = streamObject(formDict('/XObject << /F 5 0 R >>'), '1 0 0 rg 10 10 50 50 re f /F Do /F Do')
+  // A form that paints itself twice, as page content and as an appearance,
+  // and 40 forms that each paint the next twice: 2^40 forms under the depth
+  // limit alone. Each loads and draws within the limit on nested forms.
+  const doubling = [
+    ['a form that paints itself twice', pageOf(painted, [streamObject('', '/F Do'), twice])],
+    ['an appearance that paints itself twice', pageOf('/Annots [4 0 R]', ['<< /Type /Annot /Subtype /Square /Rect [0 0 200 200] /AP << /N 5 0 R >> >>', twice])],
+    [
+      '40 forms that each paint the next twice',
+      pageOf(painted, [
+        streamObject('', '/F Do'),
+        ...Array.from({ length: 40 }, (_, i) => streamObject(formDict(i < 39 ? `/XObject << /F ${6 + i} 0 R >>` : ''), i < 39 ? '/F Do /F Do' : '1 0 0 rg 10 10 50 50 re f')),
+      ]),
+    ],
+  ]
+  for (const [label, pdf] of doubling) {
+    const started = Date.now()
+    const [pixel, heap] = await withFreshModule(pdf, [], (fresh, doc) => {
+      const page = fresh._FPDF_LoadPage(doc, 0)
+      assert.notEqual(page, 0, label)
+      const bitmap = fresh._FPDFBitmap_CreateEx(200, 200, 4, 0, 0)
+      fresh._FPDFBitmap_FillRect(bitmap, 0, 0, 200, 200, 0xffffffff)
+      fresh._FPDF_RenderPageBitmap(bitmap, page, 0, 0, 200, 200, 0, FPDF_ANNOT)
+      const at = fresh._FPDFBitmap_GetBuffer(bitmap) + (199 - 35) * fresh._FPDFBitmap_GetStride(bitmap) + 35 * 4
+      const seen = [...fresh.HEAPU8.slice(at, at + 3)]
+      fresh._FPDFBitmap_Destroy(bitmap)
+      fresh._FPDF_ClosePage(page)
+      return [seen, fresh.HEAPU8.length]
+    })
+    if (process.env.SMOKE_TIMINGS) console.log(`${label}: ${Date.now() - started} ms, heap ${Math.round(heap / 1048576)} MB`)
+    assert.deepEqual(pixel, [0, 0, 255], `${label}: the first form's fill`)
+    assert.ok(Date.now() - started < 10000, `${label} took ${Date.now() - started} ms`)
+    assert.ok(heap < 1024 * 1024 * 1024, `${label} grew the heap to ${Math.round(heap / 1048576)} MB`)
+  }
+
+  // Ordinary pages draw as they did: one form painted 400 times, three
+  // levels of forms each painted three times, and a form that paints itself
+  // once, smaller each time, which PDFium follows to its depth limit.
+  const dots = Array.from({ length: 400 }, (_, i) => `q 1 0 0 1 ${(i % 20) * 10} ${Math.floor(i / 20) * 10} cm /Dot Do Q`).join('\n')
+  withPdf(pageOf('/Resources << /XObject << /Dot 5 0 R >> >> /Contents 4 0 R', [streamObject('', dots), streamObject(formDict(''), '0 0 1 rg 1 1 8 8 re f')]), (doc) => {
+    const { bytes, width, height } = renderPixels(doc)
+    const missing = Array.from({ length: 400 }, (_, i) => i).filter((i) => {
+      const offset = ((height - 1 - (Math.floor(i / 20) * 10 + 5)) * width + (i % 20) * 10 + 5) * 4
+      return bytes[offset] !== 255 || bytes[offset + 1] !== 0 || bytes[offset + 2] !== 0
+    })
+    assert.deepEqual(missing, [], 'a form painted 400 times')
+  })
+  const three = (next) => `/N Do q 1 0 0 1 ${next} 0 cm /N Do Q q 1 0 0 1 ${2 * next} 0 cm /N Do Q`
+  const nested = pageOf('/Resources << /XObject << /N 5 0 R >> >> /Contents 4 0 R', [
+    streamObject('', '/N Do'),
+    streamObject(formDict('/XObject << /N 6 0 R >>'), three(63)),
+    streamObject(formDict('/XObject << /N 7 0 R >>'), three(21)),
+    streamObject(formDict('/XObject << /N 8 0 R >>'), three(7)),
+    streamObject(formDict(''), '0 1 0 rg 1 1 5 5 re f'),
+  ])
+  withPdf(nested, (doc) => {
+    const { bytes, width, height } = renderPixels(doc)
+    const missing = Array.from({ length: 27 }, (_, i) => i).filter((i) => {
+      const offset = ((height - 1 - 3) * width + i * 7 + 3) * 4
+      return bytes[offset] !== 0 || bytes[offset + 1] !== 255 || bytes[offset + 2] !== 0
+    })
+    assert.deepEqual(missing, [], 'three levels of forms, each painted three times')
+  })
+  const smaller = pageOf(painted, [streamObject('', '/F Do'), streamObject(formDict('/XObject << /F 5 0 R >>'), '0 0 1 RG 4 w 5 5 190 190 re S q 0.9 0 0 0.9 10 10 cm /F Do Q')])
+  // The left side of the frame at depth k is at 100 - 95 * 0.9^k.
+  withPdf(smaller, (doc) => {
+    for (const depth of [0, 5, 10, 15]) {
+      const [blue, green, red] = pixelAt(doc, 100 - 95 * 0.9 ** depth, 100)
+      assert.ok(blue > red && blue > green, `the frame ${depth} forms deep: ${[blue, green, red]}`)
+    }
+  })
+
+  // An object that gives nothing after a long read (a dictionary that never
+  // closes, after the cross-reference table) is read once, not each time
+  // one of the 2,000 uses of the annotation that names it 15 times asks.
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [${'4 0 R '.repeat(2000)}] >>`,
+    `<< /Type /Annot /Subtype /Square /Rect [0 0 9 9] ${['Contents', 'T', 'AP', 'Subj', 'DA', 'RC', 'DS', 'M', 'IRT', 'Popup', 'BS', 'C', 'CreationDate', 'IC', 'Border'].map((key) => `/${key} 5 0 R`).join(' ')} >>`,
+  ]
+  let body = '%PDF-1.7\n'
+  const offsets = objects.map((object, i) => {
+    const offset = body.length
+    body += `${i + 1} 0 obj\n${object}\nendobj\n`
+    return offset
+  })
+  const table = (unclosed) =>
+    `xref\n0 6\n0000000000 65535 f \n${[...offsets, unclosed].map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size 6 /Root 1 0 R >>\n`
+  const xref = body.length
+  body += `${table(xref + table(0).length)}5 0 obj\n<< ${'x '.repeat(16000)}\nstartxref\n${xref}\n%%EOF\n`
+  withPdf(Buffer.from(body, 'latin1'), (doc) => {
+    const started = Date.now()
+    const { annots, truncated } = takeJson(m._INK_Annots_Page(doc, 0))
+    renderPixels(doc)
+    if (process.env.SMOKE_TIMINGS) console.log(`an object that does not parse, named 30,000 times: ${Date.now() - started} ms`)
+    assert.ok(Date.now() - started < 3000, `an object that does not parse took ${Date.now() - started} ms`)
+    assert.deepEqual([annots.length, truncated, annots[0].contents, annots[0].keys.length], [2000, false, undefined, 18])
+  })
+}
+
 m._INK_Destroy()
 // SMOKE_OUT, SMOKE_FORM_OUT and SMOKE_IMAGE_OUT name files to receive the saved
 // documents, for qpdf --check: the appearance document, the text box, border
