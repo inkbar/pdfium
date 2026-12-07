@@ -366,6 +366,66 @@ void AppendWideText(std::string* out,
   }
 }
 
+namespace {
+
+// The first bytes of |bytes| that are read as text for |limit| written
+// bytes: at most 2 * |limit| + 4, which |limit| written bytes never need more
+// than unless language escapes fill the string. A longer string is read to
+// there.
+ByteString TextStart(const ByteString& bytes, size_t limit) {
+  const size_t all = std::numeric_limits<size_t>::max();
+  const size_t most = limit <= (all - 4) / 2 ? 2 * limit + 4 : all;
+  const size_t read = WholeTextPrefix(bytes, most);
+  return read < bytes.GetLength() ? bytes.First(read) : bytes;
+}
+
+// Writes the text of |start|, what TextStart() read of a string; |whole|
+// says that was all of it.
+void AppendTextStart(std::string* out,
+                     const ByteString& start,
+                     bool whole,
+                     size_t limit,
+                     Budget* budget,
+                     bool* cut) {
+  const size_t read = start.GetLength();
+  const size_t before = budget->left();
+  AppendWideText(out, PDF_DecodeText(start.unsigned_span()), limit, budget,
+                 cut);
+  if (!whole) {
+    *cut = true;
+  }
+  // A quarter of the bytes read is taken when the text written was less,
+  // which only language escapes make it: text without them writes at least
+  // that much.
+  const size_t taken = before - budget->left();
+  if (read / 4 > taken && !budget->Take(read / 4 - taken)) {
+    *cut = true;
+  }
+}
+
+}  // namespace
+
+void AppendDecodedText(std::string* out,
+                       const ByteString& bytes,
+                       size_t limit,
+                       Budget* budget,
+                       bool* cut) {
+  if (bytes.IsEmpty()) {
+    out->append("\"\"");
+    return;
+  }
+  if (budget->left() == 0) {
+    // Decode nothing once the budget is spent.
+    budget->Spend();
+    *cut = true;
+    out->append("\"\"");
+    return;
+  }
+  const ByteString start = TextStart(bytes, limit);
+  AppendTextStart(out, start, start.GetLength() == bytes.GetLength(), limit,
+                  budget, cut);
+}
+
 void AppendFileText(std::string* out,
                     const ByteString& bytes,
                     size_t limit,
@@ -378,28 +438,10 @@ void AppendFileText(std::string* out,
     out->append("\"\"");
     return;
   }
-  // At most 2 * |limit| + 4 bytes are read as text: |limit| written bytes
-  // never need more unless language escapes fill the string. A longer string
-  // is read to there and cut.
-  const size_t length = bytes.GetLength();
-  const size_t all = std::numeric_limits<size_t>::max();
-  const size_t most = limit <= (all - 4) / 2 ? 2 * limit + 4 : all;
-  const size_t read = WholeTextPrefix(bytes, most);
-  const ByteString start = read < length ? bytes.First(read) : bytes;
+  const ByteString start = TextStart(bytes, limit);
   if (IsText(start)) {
-    const size_t before = budget->left();
-    AppendWideText(out, PDF_DecodeText(start.unsigned_span()), limit, budget,
-                   cut);
-    if (read < length) {
-      *cut = true;
-    }
-    // A quarter of the bytes read is taken when the text written was less,
-    // which only language escapes make it: text without them writes at
-    // least that much.
-    const size_t taken = before - budget->left();
-    if (read / 4 > taken && !budget->Take(read / 4 - taken)) {
-      *cut = true;
-    }
+    AppendTextStart(out, start, start.GetLength() == bytes.GetLength(), limit,
+                    budget, cut);
     return;
   }
   const size_t room = std::min(limit, budget->left());
@@ -656,14 +698,12 @@ bool ScriptReader::Work(size_t units) {
   return true;
 }
 
-const WideString& ScriptReader::Decode(const CPDF_Dictionary* action,
-                                       bool* cut) {
+const WideString& ScriptReader::Text(const CPDF_Object* js, bool* cut) {
   static const WideString* const kEmpty = new WideString();
-  RetainPtr<const CPDF_Object> js = action->GetDirectObjectFor("JS");
   if (!js || !(js->IsString() || js->IsStream())) {
     return *kEmpty;
   }
-  auto it = decoded_.find(js.Get());
+  auto it = decoded_.find(js);
   if (it != decoded_.end()) {
     *cut = *cut || it->second.cut;
     return it->second.text;
@@ -697,7 +737,7 @@ const WideString& ScriptReader::Decode(const CPDF_Dictionary* action,
     decoded_left_ -= decoded.text.GetLength() * sizeof(wchar_t);
   }
   *cut = *cut || decoded.cut;
-  return decoded_.emplace(js.Get(), std::move(decoded)).first->second.text;
+  return decoded_.emplace(js, std::move(decoded)).first->second.text;
 }
 
 DataVector<uint8_t> ScriptReader::StoredBytes(const CPDF_Stream* stream,
@@ -833,7 +873,8 @@ const std::vector<WideString>& ScriptReader::Sources(const CPDF_Object* action,
       continue;
     }
     if (dict->GetNameFor("S") == "JavaScript") {
-      chain.sources.push_back(Decode(dict, &chain.cut));
+      chain.sources.push_back(
+          Text(dict->GetDirectObjectFor("JS").Get(), &chain.cut));
     }
     RetainPtr<const CPDF_Object> next = dict->GetObjectFor("Next");
     if (next) {

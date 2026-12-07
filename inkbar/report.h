@@ -109,6 +109,15 @@ void AppendFileText(std::string* out,
                     size_t limit,
                     Budget* budget,
                     bool* cut);
+// A string's bytes as a JSON string of the text PDFium decodes from them,
+// whatever they hold: what AppendWideText writes of PDF_DecodeText(), with
+// the bytes read, the cut and the charge AppendFileText gives text. An empty
+// string writes "" and takes nothing.
+void AppendDecodedText(std::string* out,
+                       const ByteString& bytes,
+                       size_t limit,
+                       Budget* budget,
+                       bool* cut);
 // Text PDFium decoded, cut the same way.
 void AppendWideText(std::string* out,
                     const WideString& text,
@@ -245,6 +254,12 @@ class ScriptReader {
   // is spent. Sets |*cut| when one was cut or the chain was longer.
   const std::vector<WideString>& Sources(const CPDF_Object* action, bool* cut);
 
+  // The text of |object| when it is a string or a stream, read as the /JS of
+  // an action in a chain is: decoded once a report, a stream within the
+  // decode allowance, and cut as CutText cuts it at kMaxScriptBytes. Empty
+  // for any other object. Sets |*cut| when it was cut or not decoded.
+  const WideString& Text(const CPDF_Object* object, bool* cut);
+
   // The keys of an /AA dictionary whose chains hold JavaScript, in key order,
   // each with its chain.
   using Keyed = std::vector<std::pair<ByteString, RetainPtr<const CPDF_Object>>>;
@@ -261,7 +276,6 @@ class ScriptReader {
     std::vector<WideString> sources;
     bool cut = false;
   };
-  const WideString& Decode(const CPDF_Dictionary* action, bool* cut);
   // The decoded bytes of a /JS stream, at most kMaxScriptStreamBytes and what
   // the decode allowance has left, charged to it. Sets |*cut| when the stream
   // held more or was not decoded.
