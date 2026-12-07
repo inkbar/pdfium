@@ -147,6 +147,9 @@ extern "C" {
 // 50,000 dictionaries, so signatures past them are missing and a caller must
 // not take the list as complete when "tooLarge" is set ("truncated" does not
 // say so). An entry the budget cut has "truncated": true and ends the list.
+// There the names are read within the name allowance "tooLarge" describes,
+// taken afresh: an entry whose name it cannot take has "field": "" and
+// "truncated": true, ends the list, and the report says "truncated".
 //
 // A field: "name" its full name; "objectNumber" and "generation" absent for
 // a direct dictionary; "kind" PDFium's reading of /FT and /Ff; "flags" /Ff,
@@ -174,7 +177,9 @@ extern "C" {
 // field's dictionary in the walk "groups" describes, absent when the walk did
 // not reach it (a field the page sweep recovered, or one past a cap). With
 // it come "t" and "parentIsWalkParent", as for a group.
-// "options" is /Opt of a choice field as PDFium reads it. "maxLength" is
+// "options" is /Opt of a choice field as PDFium reads it, each string read
+// as AppendDecodedText reads one (report.h): at most its first 2 MB + 4
+// bytes, for 1 MB written. "maxLength" is
 // /MaxLen of a text field, present when it is not 0. "topIndex" is a list
 // box's /TI. "tooltip" is the field dictionary's own /TU. "signature" is
 // given when /FT, inherited, is the name Sig and the field's own /V is a
@@ -188,7 +193,8 @@ extern "C" {
 // any other direct dictionary, and are matched by the dictionary itself.
 // "onState" (the name of the first state of /AP /N that is not Off) and
 // "exportValue" (its /Opt entry when the field has /Opt, else onState as
-// text) are a checkbox's or a radio's. "borderColor" (/MK /BC),
+// text, read as an option is) are a checkbox's or a radio's. "borderColor"
+// (/MK /BC),
 // "backgroundColor" (/MK /BG) are numbers as written, any length;
 // "rotation" is /MK /R and "caption" /MK /CA. "q", "da" are inherited along
 // /Parent; "tooltip" is the widget's own /TU and "pmd" true when the widget
@@ -293,7 +299,10 @@ extern "C" {
 // in "fields" of the field whose full name its dictionary has (as
 // CPDF_InteractiveForm::GetFieldInCalculationOrder finds it), or -1;
 // "calculationOrderRefs" the same
-// entries as references, null for one that is not a reference.
+// entries as references, null for one that is not a reference. The entries'
+// names are read within the name allowance "tooLarge" describes, taken
+// afresh: once they have cost it, each later entry is -1 and the report says
+// "truncated". No name is read when "fields" is empty.
 // "fieldTreeDepth" is the deepest level of /Fields and /Kids below /Fields
 // (1 for a top-level field), and "fieldTreeRevisits" whether the walk reached
 // a dictionary or a /Kids array a second time (a loop, or one shared). The
@@ -307,6 +316,14 @@ extern "C" {
 // is []: its field tree takes time that grows with the square of what it
 // loads, about 19 s for 50,000 fields, so no part of the list can be had
 // cheaply. /CO is still reported.
+// The form is refused the same way when its names cost too much to read.
+// PDFium reads the full name of every field it loads, each /T along /Parent
+// put in front of the name so far, so a /T is copied once for each level from
+// its dictionary down to the one named. A name costs those bytes (the bytes
+// of each /T times the levels from it down) and 16 a level, and the names of
+// every dictionary of the field tree and every widget the sweep would add
+// may cost 64 MB (67,108,864) in all: fields that share one long /T, or that
+// sit under a long chain of /Parent, pass it.
 //
 // "truncated": a cap cut the report short. At most 50,000 fields and 50,000
 // /CO entries; the fields take at most half the report, charged as they are
