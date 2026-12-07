@@ -211,21 +211,25 @@ constexpr size_t kMaxDecodedBytes = 16 * 1024 * 1024;
 //    first filter PDFium takes for an image's (any name it does not decode,
 //    BrotliDecode among them in this build) gives its first stored bytes, as
 //    PDFium reads it;
-//  - a stream whose one filter is FlateDecode, with no /DecodeParms or with
-//    one PDFium reads as no predictor, is inflated here with zlib, which
-//    stops at the cap;
-//  - any other (a chain of filters, a predictor, another filter) is decoded
-//    by PDFium, whose stream reader runs the filters to the end with no cap,
-//    and only when no stage of it can pass the cap: its stored size times
-//    the most its filters can grow it. A larger one is not decoded, and its
-//    source is empty and cut.
+//  - a stream whose last filter is FlateDecode, with no /DecodeParms or with
+//    one PDFium reads as no predictor, alone or after ASCII85Decode and
+//    ASCIIHexDecode filters, is decoded here: the ASCII filters by PDFium's
+//    decoders, which give at most 4 bytes for each they read, and the
+//    inflating with zlib, which stops at the cap;
+//  - any other (a predictor, LZW, run lengths, another chain) is decoded by
+//    PDFium, whose stream reader runs the filters to the end with no cap,
+//    and only when the most every stage of it could produce (its stored size
+//    times the most its filters can grow it) fits what the allowance below
+//    has left. A larger one is not decoded, and its source is empty and cut.
+//    Of what PDFium gives, the first bytes up to the cap are kept.
 // An encrypted file's streams are read the same way: PDFium decrypts a
 // stream when it parses the object, so its stored bytes are already plain.
 constexpr size_t kMaxScriptStreamBytes = 4 * kMaxScriptBytes + 3;
 // The most bytes one report reads from /JS streams and decodes from them,
 // whatever text they leave. A stream read as stored is charged the bytes
-// taken. A stream inflated here is charged its stored bytes and the bytes
-// inflated. A stream PDFium decodes is charged its stored bytes and, before
+// taken. A stream inflated here is charged its stored bytes, before each
+// ASCII filter 4 bytes (1 for ASCIIHex) for each that filter reads, and the
+// bytes inflated. A stream PDFium decodes is charged its stored bytes and, before
 // it is decoded, the most every stage of its filters could produce (a stage
 // can do that work and leave nothing), and is not decoded when that is more
 // than is left. A stream is cut to what is left, and once it is spent no
