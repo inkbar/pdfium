@@ -650,7 +650,7 @@ class PageTable final : public Observable::ObserverIface {
       }
       return -1;
     }
-    // A corrupt page tree may give an index that is no page.
+    // An index at or past the page count is never asked for.
     return found->index < static_cast<uint32_t>(doc_->GetPageCount())
                ? static_cast<int>(found->index)
                : -1;
@@ -666,7 +666,7 @@ class PageTable final : public Observable::ObserverIface {
     RetainPtr<const CPDF_Array> kids;
     size_t next = 0;
   };
-  // FindPageIndex() in cpdf_document.cpp stops at this depth.
+  // TraversePDFPages() in cpdf_document.cpp stops at this depth, for good.
   static constexpr size_t kMaxLevel = 1024;
 
   bool Charge(uint64_t cost) {
@@ -679,60 +679,33 @@ class PageTable final : public Observable::ObserverIface {
     return true;
   }
 
-  void Add(uint32_t number, uint64_t index) {
-    // The walk reads at most kMaxPageWalk entries, so an index fits. One
-    // that is no page still stands, as the first found for its object.
-    if (number) {
-      found_.push_back({number, static_cast<uint32_t>(index)});
+  // |node| takes the next index. A direct dictionary has no number to be
+  // found by.
+  void Serve(const CPDF_Dictionary* node) {
+    // The walk reads at most kMaxPageWalk entries, so an index fits.
+    if (node->GetObjNum()) {
+      found_.push_back({node->GetObjNum(), static_cast<uint32_t>(index_)});
     }
+    ++index_;
   }
 
-  // Reads |node|, |level| levels down, as FindPageIndex() does before it
-  // walks the node's kids, and puts it on |levels| when they are to be
-  // walked. False when the allowance is spent.
-  bool Enter(RetainPtr<const CPDF_Dictionary> node,
-             size_t level,
-             std::vector<Level>* levels) {
-    if (!Charge(1)) {
-      return false;
-    }
-    if (!node->KeyExist("Kids")) {
-      Add(node->GetObjNum(), index_);
-      ++index_;
-      return true;
-    }
-    RetainPtr<const CPDF_Array> kids = node->GetArrayFor("Kids");
-    if (!kids || level >= kMaxLevel) {
-      return true;
-    }
-    // A count that is not positive: 0 is passed over, and a negative one is
-    // a size larger than any /Kids.
-    const int count = node->GetIntegerFor("Count");
-    if (count == 0) {
-      return true;
-    }
-    if (count > 0 && static_cast<size_t>(count) == kids->size()) {
-      if (!Charge(kids->size())) {
-        return false;
-      }
-      for (size_t i = 0; i < kids->size(); ++i) {
-        RetainPtr<const CPDF_Reference> kid = ToReference(kids->GetObjectAt(i));
-        if (kid) {
-          Add(kid->GetRefObjNum(), index_ + i);
-        }
-      }
-    }
-    levels->push_back({std::move(node), std::move(kids), 0});
-    return true;
-  }
-
+  // As CPDF_Document::TraversePDFPages() hands out pages when they are
+  // asked for in order.
   void Walk() {
     const CPDF_Dictionary* root = doc_->GetRoot();
     RetainPtr<const CPDF_Dictionary> pages =
         root ? root->GetDictFor("Pages") : nullptr;
     std::vector<Level> levels;
-    bool going = pages && Enter(std::move(pages), 0, &levels);
-    while (going && !levels.empty()) {
+    if (pages) {
+      RetainPtr<const CPDF_Array> kids = pages->GetArrayFor("Kids");
+      if (kids) {
+        levels.push_back({std::move(pages), std::move(kids), 0});
+      } else if (CPDF_Document::IsPageTreeLeaf(pages.Get())) {
+        // A root with no /Kids array is the one page.
+        Serve(pages.Get());
+      }
+    }
+    while (!levels.empty()) {
       Level& top = levels.back();
       if (top.next >= top.kids->size()) {
         levels.pop_back();
@@ -742,13 +715,31 @@ class PageTable final : public Observable::ObserverIface {
         break;
       }
       RetainPtr<const CPDF_Dictionary> kid = top.kids->GetDictAt(top.next++);
-      if (!kid || kid == top.node) {
+      if (!kid) {
+        // An entry that is no dictionary takes an index and serves no page.
+        ++index_;
         continue;
       }
-      // |top| may move when a level is added; it is not used again.
-      going = Enter(std::move(kid), levels.size(), &levels);
+      if (kid == top.node) {
+        continue;
+      }
+      if (!kid->KeyExist("Kids")) {
+        Serve(kid.Get());
+        continue;
+      }
+      RetainPtr<const CPDF_Array> kids = kid->GetArrayFor("Kids");
+      if (!kids) {
+        // A /Kids that is no array: the node takes no index.
+        continue;
+      }
+      if (levels.size() >= kMaxLevel) {
+        // PDFium serves no page it has not served once it comes this deep.
+        break;
+      }
+      // |top| may move here; it is not used again.
+      levels.push_back({std::move(kid), std::move(kids), 0});
     }
-    // The first found for each object, in order of object number.
+    // The first index of each object, in order of object number.
     std::stable_sort(found_.begin(), found_.end(),
                      [](const Found& a, const Found& b) {
                        return a.number < b.number;

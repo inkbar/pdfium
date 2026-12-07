@@ -211,7 +211,7 @@ FieldWalk WalkFields(const CPDF_Array* fields) {
 // character, in its field tree and again while it reads one, and the report
 // keeps the names it wrote to find /CO's entries by. Loading and reporting a
 // form grew the heap by about 7 bytes for each byte of name measured: 114 MB
-// for 256 names of 64 KB, 126 MB for 16,000 of 1 KB, and 216 MB to 244 MB
+// for 256 names of 64 KB, 121 MB for 16,000 of 1 KB, and 216 MB to 244 MB
 // for 32 MB of names, so 16 MB is the most that stays under 200 MB. It is
 // also what a report writes: a form with more could not give all its names.
 // Names in real files are under 1 KB; 64 KB leaves room for any a person
@@ -1703,9 +1703,9 @@ char* INK_Form(FPDF_DOCUMENT doc) {
   for (size_t i = 0; i < walk.order.size() && names_fit; ++i) {
     names_fit = names.Take(walk.order[i].Get());
   }
-  // PDFium's field tree takes time that grows with the square of what it
-  // loads, about 19 s for 50,000 fields, so above that it is not loaded; nor
-  // is it when the names of what it would load cost more than the allowance.
+  // A form of more dictionaries than a report could list several times
+  // over is not loaded; nor is one when the names of what it would load
+  // cost more than the allowance.
   const bool too_large = tree.too_many ||
                          tree.seen.size() + reconciled > kMaxFields ||
                          !names_fit;

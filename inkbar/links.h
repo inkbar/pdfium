@@ -175,9 +175,8 @@ class CPDF_Object;
 
 namespace inkbar::links {
 
-// The most page tree nodes and /Kids entries the one walk of a document's
-// page tree reads. A tree of the most pages PDFium takes (1,048,575) listed
-// one by one costs about 3,150,000.
+// The most /Kids entries the one walk of a document's page tree reads. A
+// tree of the most pages PDFium takes (1,048,575) has few more than that.
 constexpr uint64_t kMaxPageWalk = 4194304;
 
 // Finds the page an explicit destination names, from a table of the
@@ -185,27 +184,37 @@ constexpr uint64_t kMaxPageWalk = 4194304;
 // tree, and kept until the document is closed. The module has no call that
 // changes a page tree.
 //
-// The table gives each object the index CPDF_Document::GetPageIndex() gives
-// it on a document just opened: the walk is FindPageIndex()'s, for every
-// object at once. So a node with no /Kids is a page and takes the next
-// index; a node whose /Count is 0 or absent is passed over with its pages; a
-// node whose /Count equals the length of its /Kids gives each entry of
-// /Kids that is a reference, page or not, the node's first index plus its
-// place; an object listed more than once has the index found first; a node
-// 1,024 levels down is not read; and an index that is not below the page
-// count (the root's /Count, when that is from 1 to 1,048,574) is -1. PDFium
-// has no visited set here and neither has the walk: a node listed twice is
-// walked twice and its pages counted twice.
+// A viewer shows pages by the index it gives FPDF_LoadPage, so the table
+// gives each object the first index at which FPDF_LoadPage serves it, when
+// the pages are loaded in order: the walk is CPDF_Document's
+// TraversePDFPages(). It goes down the tree's /Kids in order and reads no
+// /Count. A dictionary with no /Kids entry is a page, whatever its /Type,
+// and takes the next index. An entry of /Kids that is no dictionary takes
+// an index and serves no page. A node listed in its own /Kids is passed
+// over there, and a node whose /Kids is no array takes no index. Nothing is
+// remembered as visited: a page or a node listed twice is served twice, and
+// has its first index. The walk ends at a node 1,024 levels down, as PDFium
+// serves no further page after one. A root with no /Kids array is the one
+// page when it is a page. An index that is not below the page count (the
+// root's /Count when that is from 1 to 1,048,574, else the pages PDFium
+// counts) is never served. An object that is never served, a page tree node
+// among them, is -1.
 //
-// Two things differ from a GetPageIndex() call. PDFium first looks in its
-// list of pages already loaded, so in a file whose /Count entries disagree
-// with its tree its answer depends on which pages were loaded before; the
-// table's does not. And a destination whose page is a direct dictionary is
-// -1 here, where PDFium gives the first page it has not loaded yet.
+// On a tree whose /Count entries match its pages this is the index
+// CPDF_Document::GetPageIndex() gives. On one where they do not, that call
+// gives other answers: it trusts each /Count to pass over nodes, and it
+// writes what it finds into the list FPDF_LoadPage serves pages from, so
+// its answers, and the pages served, depend on the lookups made before in
+// the same document. The reports make no such call. A destination whose
+// page is a direct dictionary is -1 here, where that call gives the first
+// page not loaded yet. Two shapes are not mirrored: in a linearized file
+// PDFium serves the first page from the file's header, not the tree, and a
+// node with /Type /Page whose /Kids is no array, last in the tree, is
+// served the second time its index is asked for.
 //
-// The walk reads at most kMaxPageWalk nodes and entries. When it stops
-// there, an object it found has its index, and one it did not is -1 and
-// sets |*cut|: the report says "truncated".
+// The walk reads at most kMaxPageWalk entries. When it stops there, an
+// object it found has its index, and one it did not is -1 and sets |*cut|:
+// the report says "truncated".
 class PageFinder {
  public:
   explicit PageFinder(CPDF_Document* doc) : doc_(doc) {}

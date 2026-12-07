@@ -317,9 +317,9 @@ extern "C" {
 // more than 50,000 dictionaries, or those and the dictionaries the page sweep
 // would add to the form number more than 50,000, PDFium's form is not loaded
 // and "fields"
-// is []: its field tree takes time that grows with the square of what it
-// loads, about 19 s for 50,000 fields, so no part of the list can be had
-// cheaply. /CO is still reported.
+// is []. A form of 49,000 fields loads and reports in under a second, and a
+// report lists at most about 8,000 fields, so the cap bounds the time and
+// memory a form may take, not what a report can show. /CO is still reported.
 // The sweep adds each widget annotation outside the tree with /FT along
 // /Parent, and with it what PDFium loads for it: every dictionary under the
 // top of the widget's /Parent chain (32 levels up at most) that the tree
