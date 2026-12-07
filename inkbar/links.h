@@ -30,12 +30,12 @@ extern "C" {
 // the file). PDFium still parses an object the report reads, which holds it
 // in memory whole.
 //
-// A destination's page is looked up as CPDF_Dest::GetDestPageIndex() does
-// it, once a report for each object (PageFinder below). PDFium reads its
-// page list for it, which is as long as the page tree's /Count says, so each
-// lookup is charged the page count against 268,435,456 entries a report.
-// Once that is spent a page not looked up before is -1 and the report says
-// "truncated"; its lists go on.
+// A destination's page is looked up in a table of the page tree that is
+// made once a document (PageFinder below), not by PDFium, whose lookup reads
+// its page list and then the whole tree for an object that is no page. The
+// walk that makes the table reads at most 4,194,304 nodes and entries; a
+// page it did not reach is -1 and the report says "truncated"; its lists go
+// on.
 //
 // Dest   = { "page": 3, "pageRef": [12, 0] | null, "fit": "XYZ",
 //            "args": [72, 700, null, null], "argCount": 3,
@@ -175,17 +175,37 @@ class CPDF_Object;
 
 namespace inkbar::links {
 
-// The most entries of the document's page list one report's destinations may
-// have read for them. PDFium finds the page a destination names by reading
-// its page list, which is as long as the page tree's /Count says (up to
-// 1,048,575, whatever the tree holds), to the end for an object that is no
-// page. 268,435,456 entries take about half a second; a file of 16,384 pages
-// can name each of them.
-constexpr uint64_t kMaxPageScan = 268435456;
+// The most page tree nodes and /Kids entries the one walk of a document's
+// page tree reads. A tree of the most pages PDFium takes (1,048,575) listed
+// one by one costs about 3,150,000.
+constexpr uint64_t kMaxPageWalk = 4194304;
 
-// Finds the pages the explicit destinations of one report name. An object is
-// looked up once a report, and each lookup is charged the page count before
-// it is made.
+// Finds the page an explicit destination names, from a table of the
+// document's page tree that is made on the first lookup, in one walk of the
+// tree, and kept until the document is closed. The module has no call that
+// changes a page tree.
+//
+// The table gives each object the index CPDF_Document::GetPageIndex() gives
+// it on a document just opened: the walk is FindPageIndex()'s, for every
+// object at once. So a node with no /Kids is a page and takes the next
+// index; a node whose /Count is 0 or absent is passed over with its pages; a
+// node whose /Count equals the length of its /Kids gives each entry of
+// /Kids that is a reference, page or not, the node's first index plus its
+// place; an object listed more than once has the index found first; a node
+// 1,024 levels down is not read; and an index that is not below the page
+// count (the root's /Count, when that is from 1 to 1,048,574) is -1. PDFium
+// has no visited set here and neither has the walk: a node listed twice is
+// walked twice and its pages counted twice.
+//
+// Two things differ from a GetPageIndex() call. PDFium first looks in its
+// list of pages already loaded, so in a file whose /Count entries disagree
+// with its tree its answer depends on which pages were loaded before; the
+// table's does not. And a destination whose page is a direct dictionary is
+// -1 here, where PDFium gives the first page it has not loaded yet.
+//
+// The walk reads at most kMaxPageWalk nodes and entries. When it stops
+// there, an object it found has its index, and one it did not is -1 and
+// sets |*cut|: the report says "truncated".
 class PageFinder {
  public:
   explicit PageFinder(CPDF_Document* doc) : doc_(doc) {}
@@ -193,20 +213,18 @@ class PageFinder {
   PageFinder& operator=(const PageFinder&) = delete;
 
   CPDF_Document* doc() const { return doc_; }
-  // What CPDF_Dest::GetDestPageIndex() gives |dest|. Once the allowance is
-  // spent a page that was not looked up before is -1 and |*cut| is set.
+  // What CPDF_Dest::GetDestPageIndex() gives |dest|, with the page looked
+  // up in the table.
   int IndexOf(const CPDF_Array* dest, bool* cut);
 
  private:
   CPDF_Document* const doc_;
-  std::map<uint32_t, int> found_;
-  uint64_t left_ = kMaxPageScan;
 };
 
 // Writes |dest| as the Dest above for an explicit destination of this file
-// (a page number that is not a page of the document is -1, and so is one
-// |pages| did not look up, which sets |*cut|), or null when it is not an
-// array.
+// (a page that is not a page of the document is -1, and so is one the walk
+// of the page tree did not reach, which sets |*cut|), or null when it is not
+// an array.
 void AppendLocalDest(std::string* out,
                      PageFinder* pages,
                      const CPDF_Object* dest,

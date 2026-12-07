@@ -302,8 +302,8 @@ extern "C" {
 // CPDF_InteractiveForm::GetFieldInCalculationOrder finds it), or -1;
 // "calculationOrderRefs" the same
 // entries as references, null for one that is not a reference. The field is
-// CPDF_InteractiveForm::GetFieldByDict()'s, which reads the entry's full
-// name. The names are read within the name allowances "tooLarge" describes,
+// the first written whose full name is the entry's, found in a table of the
+// names written. The names are read within the name allowances "tooLarge" describes,
 // taken afresh: from the first entry they cannot take (one whose name is
 // over 64 KB, or once the entries' names have cost them) each entry is -1
 // and the report says "truncated". No name is read when "fields" is empty.
@@ -333,7 +333,7 @@ extern "C" {
 // add may cost 64 MB (67,108,864) in all: fields that share one long /T, or
 // that sit under a long chain of /Parent, pass it. PDFium also keeps the
 // names, as text of 4 bytes a character, so one full name may hold at most
-// 64 KB (65,536 bytes) of /T and all of them 8 MB (8,388,608) between them;
+// 64 KB (65,536 bytes) of /T and all of them 16 MB (16,777,216) between them;
 // names in real files are under 1 KB.
 //
 // "truncated": a cap cut the report short. At most 50,000 fields and 50,000

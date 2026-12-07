@@ -208,11 +208,16 @@ FieldWalk WalkFields(const CPDF_Array* fields) {
 
 // The most bytes of /T one full name may hold, and the most all the names
 // costed may hold between them. PDFium keeps a name as text of 4 bytes a
-// character, in its field tree and again while it reads one, so 8 MB of names
-// are 32 MB there. Names in real files are under 1 KB; 64 KB leaves room for
-// any a person wrote and keeps one name's copies under 1 MB.
+// character, in its field tree and again while it reads one, and the report
+// keeps the names it wrote to find /CO's entries by. Loading and reporting a
+// form grew the heap by about 7 bytes for each byte of name measured: 114 MB
+// for 256 names of 64 KB, 126 MB for 16,000 of 1 KB, and 216 MB to 244 MB
+// for 32 MB of names, so 16 MB is the most that stays under 200 MB. It is
+// also what a report writes: a form with more could not give all its names.
+// Names in real files are under 1 KB; 64 KB leaves room for any a person
+// wrote and keeps one name's copies under 1 MB.
 constexpr uint64_t kMaxNameBytes = 64 * 1024;
-constexpr uint64_t kMaxNamesBytes = 8 * 1024 * 1024;
+constexpr uint64_t kMaxNamesBytes = 16 * 1024 * 1024;
 
 // What reading full names costs, and allowances of it.
 // CPDF_FormField::GetFullNameForDict() climbs /Parent and puts each /T in
@@ -1693,8 +1698,8 @@ char* INK_Form(FPDF_DOCUMENT doc) {
   // For a form too large to load the walk gives only the signatures of its
   // first 50,000 dictionaries; "tooLarge" says so, and "truncated" does not.
   const FieldWalk walk = WalkFields(root_fields.Get());
-  // PDFium reads the full name of every field it loads, more than once, and
-  // the report reads each again.
+  // PDFium reads the full name of every field it loads, as it adds the
+  // field, and the report reads each again.
   for (size_t i = 0; i < walk.order.size() && names_fit; ++i) {
     names_fit = names.Take(walk.order[i].Get());
   }
@@ -1758,8 +1763,9 @@ char* INK_Form(FPDF_DOCUMENT doc) {
 
   AppendNextKey(&out, "fields");
   out.push_back('[');
-  // Each written field's index in "fields".
-  std::map<const CPDF_FormField*, int> index_of;
+  // Each written field's index in "fields", by its full name: at most
+  // kMaxNamesBytes of names, at 4 bytes a character.
+  std::map<WideString, int> index_of;
   std::string groups = "[";
   if (!too_large) {
     int written = 0;
@@ -1791,7 +1797,7 @@ char* INK_Form(FPDF_DOCUMENT doc) {
         truncated = true;
         break;
       }
-      index_of.try_emplace(field, written);
+      index_of.try_emplace(field->GetFullName(), written);
       field_index.try_emplace(dict, written);
       ++written;
       // A field the budget cut ends the list.
@@ -1877,7 +1883,7 @@ char* INK_Form(FPDF_DOCUMENT doc) {
     auto it = index_of.end();
     if (entry && !index_of.empty()) {
       if (names.Take(entry.Get())) {
-        it = index_of.find(form->GetFieldByDict(entry.Get()));
+        it = index_of.find(CPDF_FormField::GetFullNameForDict(entry.Get()));
       } else {
         truncated = true;
       }

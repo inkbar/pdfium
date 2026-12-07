@@ -13,9 +13,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_boolean.h"
@@ -30,6 +33,7 @@
 #include "core/fpdfdoc/cpdf_nametree.h"
 #include "core/fxcrt/bytestring.h"
 #include "core/fxcrt/compiler_specific.h"
+#include "core/fxcrt/observed_ptr.h"
 #include "core/fxcrt/retain_ptr.h"
 #include "core/fxcrt/span.h"
 #include "core/fxcrt/widestring.h"
@@ -623,6 +627,165 @@ void WalkOutline(OutlineWalk* walk, const CPDF_Dictionary* parent, int depth) {
   }
 }
 
+// The index of each object in a document's page tree, as PageFinder in
+// links.h describes it. Forgotten when the document is destroyed.
+class PageTable final : public Observable::ObserverIface {
+ public:
+  explicit PageTable(CPDF_Document* doc) : doc_(doc) {
+    doc_->AddObserver(this);
+    Walk();
+  }
+  ~PageTable() override = default;
+
+  // Erases this table, which deletes it.
+  void OnObservableDestroyed() override;
+
+  int IndexOf(uint32_t number, bool* cut) const {
+    const auto found = std::lower_bound(
+        found_.begin(), found_.end(), number,
+        [](const Found& entry, uint32_t value) { return entry.number < value; });
+    if (found == found_.end() || found->number != number) {
+      if (!whole_) {
+        *cut = true;
+      }
+      return -1;
+    }
+    // A corrupt page tree may give an index that is no page.
+    return found->index < static_cast<uint32_t>(doc_->GetPageCount())
+               ? static_cast<int>(found->index)
+               : -1;
+  }
+
+ private:
+  struct Found {
+    uint32_t number;
+    uint32_t index;
+  };
+  struct Level {
+    RetainPtr<const CPDF_Dictionary> node;
+    RetainPtr<const CPDF_Array> kids;
+    size_t next = 0;
+  };
+  // FindPageIndex() in cpdf_document.cpp stops at this depth.
+  static constexpr size_t kMaxLevel = 1024;
+
+  bool Charge(uint64_t cost) {
+    if (cost > left_) {
+      left_ = 0;
+      whole_ = false;
+      return false;
+    }
+    left_ -= cost;
+    return true;
+  }
+
+  void Add(uint32_t number, uint64_t index) {
+    // The walk reads at most kMaxPageWalk entries, so an index fits. One
+    // that is no page still stands, as the first found for its object.
+    if (number) {
+      found_.push_back({number, static_cast<uint32_t>(index)});
+    }
+  }
+
+  // Reads |node|, |level| levels down, as FindPageIndex() does before it
+  // walks the node's kids, and puts it on |levels| when they are to be
+  // walked. False when the allowance is spent.
+  bool Enter(RetainPtr<const CPDF_Dictionary> node,
+             size_t level,
+             std::vector<Level>* levels) {
+    if (!Charge(1)) {
+      return false;
+    }
+    if (!node->KeyExist("Kids")) {
+      Add(node->GetObjNum(), index_);
+      ++index_;
+      return true;
+    }
+    RetainPtr<const CPDF_Array> kids = node->GetArrayFor("Kids");
+    if (!kids || level >= kMaxLevel) {
+      return true;
+    }
+    // A count that is not positive: 0 is passed over, and a negative one is
+    // a size larger than any /Kids.
+    const int count = node->GetIntegerFor("Count");
+    if (count == 0) {
+      return true;
+    }
+    if (count > 0 && static_cast<size_t>(count) == kids->size()) {
+      if (!Charge(kids->size())) {
+        return false;
+      }
+      for (size_t i = 0; i < kids->size(); ++i) {
+        RetainPtr<const CPDF_Reference> kid = ToReference(kids->GetObjectAt(i));
+        if (kid) {
+          Add(kid->GetRefObjNum(), index_ + i);
+        }
+      }
+    }
+    levels->push_back({std::move(node), std::move(kids), 0});
+    return true;
+  }
+
+  void Walk() {
+    const CPDF_Dictionary* root = doc_->GetRoot();
+    RetainPtr<const CPDF_Dictionary> pages =
+        root ? root->GetDictFor("Pages") : nullptr;
+    std::vector<Level> levels;
+    bool going = pages && Enter(std::move(pages), 0, &levels);
+    while (going && !levels.empty()) {
+      Level& top = levels.back();
+      if (top.next >= top.kids->size()) {
+        levels.pop_back();
+        continue;
+      }
+      if (!Charge(1)) {
+        break;
+      }
+      RetainPtr<const CPDF_Dictionary> kid = top.kids->GetDictAt(top.next++);
+      if (!kid || kid == top.node) {
+        continue;
+      }
+      // |top| may move when a level is added; it is not used again.
+      going = Enter(std::move(kid), levels.size(), &levels);
+    }
+    // The first found for each object, in order of object number.
+    std::stable_sort(found_.begin(), found_.end(),
+                     [](const Found& a, const Found& b) {
+                       return a.number < b.number;
+                     });
+    found_.erase(std::unique(found_.begin(), found_.end(),
+                             [](const Found& a, const Found& b) {
+                               return a.number == b.number;
+                             }),
+                 found_.end());
+    found_.shrink_to_fit();
+  }
+
+  CPDF_Document* const doc_;
+  std::vector<Found> found_;
+  uint64_t index_ = 0;
+  uint64_t left_ = inkbar::links::kMaxPageWalk;
+  bool whole_ = true;
+};
+
+std::map<CPDF_Document*, std::unique_ptr<PageTable>>& PageTables() {
+  static auto* tables = new std::map<CPDF_Document*, std::unique_ptr<PageTable>>;
+  return *tables;
+}
+
+void PageTable::OnObservableDestroyed() {
+  PageTables().erase(doc_);
+}
+
+const PageTable* PagesFor(CPDF_Document* doc) {
+  auto& tables = PageTables();
+  auto it = tables.find(doc);
+  if (it == tables.end()) {
+    it = tables.emplace(doc, std::make_unique<PageTable>(doc)).first;
+  }
+  return it->second.get();
+}
+
 char* Copy(const std::string& text) {
   char* json = static_cast<char*>(malloc(text.size() + 1));
   if (json) {
@@ -648,26 +811,10 @@ int PageFinder::IndexOf(const CPDF_Array* dest, bool* cut) {
     return -1;
   }
   const uint32_t number = page->GetObjNum();
-  // A direct dictionary has no number to keep the answer under.
-  const auto known = number ? found_.find(number) : found_.end();
-  if (known != found_.end()) {
-    return known->second;
-  }
-  // CPDF_Document::GetPageIndex() reads its whole page list, as long as the
-  // page tree's /Count says, for an object that is no page.
-  const uint64_t cost =
-      std::max<uint64_t>(1, static_cast<uint64_t>(doc_->GetPageCount()));
-  if (cost > left_) {
-    left_ = 0;
-    *cut = true;
+  if (!number) {
     return -1;
   }
-  left_ -= cost;
-  const int index = doc_->GetPageIndex(number);
-  if (number) {
-    found_.emplace(number, index);
-  }
-  return index;
+  return PagesFor(doc_)->IndexOf(number, cut);
 }
 
 void AppendLocalDest(std::string* out,
