@@ -415,7 +415,17 @@ class CFieldTree {
     ~Node() = default;
 
     void AddChildNode(std::unique_ptr<Node> node) {
+      // Inkbar: the first child of a name is the one found by it.
+      by_name_.try_emplace(node->short_name_, node.get());
       children_.push_back(std::move(node));
+    }
+
+    // Inkbar: the first child whose short name is |short_name|, as a scan
+    // of the children in order finds it, without the scan: a form of 16,000
+    // fields whose names of 1 KB differ at the end took 76 s to load.
+    Node* FindChild(const WideString& short_name) const {
+      const auto found = by_name_.find(short_name);
+      return found != by_name_.end() ? found->second : nullptr;
     }
 
     size_t GetChildrenCount() const { return children_.size(); }
@@ -469,6 +479,8 @@ class CFieldTree {
     }
 
     std::vector<std::unique_ptr<Node>> children_;
+    // Inkbar: points into |children_|. See FindChild().
+    std::map<WideString, Node*> by_name_;
     WideString short_name_;
     RetainPtr<CPDF_FormField> field_;
     const int level_;
@@ -481,12 +493,20 @@ class CFieldTree {
   CPDF_FormField* GetField(const WideString& full_name);
 
   Node* GetRoot() { return root_.get(); }
+  // Inkbar: every field in the order Node::GetFieldAtIndex() counts them,
+  // listed in one walk and kept until a field is set. Asking for each field
+  // by its index walked the tree from the root each time, so listing 49,000
+  // fields took several seconds a pass.
+  const std::vector<CPDF_FormField*>& Fields();
   Node* FindNode(const WideString& full_name);
   Node* AddChild(Node* pParent, const WideString& short_name);
   Node* Lookup(Node* pParent, WideStringView short_name);
 
  private:
   std::unique_ptr<Node> root_;
+  // Inkbar: see Fields().
+  std::vector<CPDF_FormField*> fields_;
+  bool fields_listed_ = false;
 };
 
 CFieldTree::CFieldTree() : root_(std::make_unique<Node>()) {}
@@ -515,13 +535,35 @@ CFieldTree::Node* CFieldTree::Lookup(Node* pParent, WideStringView short_name) {
     return nullptr;
   }
 
-  for (size_t i = 0; i < pParent->GetChildrenCount(); ++i) {
-    Node* node = pParent->GetChildAt(i);
-    if (node->GetShortName() == short_name) {
-      return node;
+  // Inkbar: see Node::FindChild().
+  return pParent->FindChild(WideString(short_name));
+}
+
+const std::vector<CPDF_FormField*>& CFieldTree::Fields() {
+  if (!fields_listed_) {
+    fields_.clear();
+    // A node's field, then its children's in order. A node is at most
+    // kMaxRecursion levels down.
+    std::vector<std::pair<Node*, size_t>> path;
+    path.emplace_back(root_.get(), 0);
+    if (root_->GetField()) {
+      fields_.push_back(root_->GetField());
     }
+    while (!path.empty()) {
+      auto& [node, next] = path.back();
+      if (next >= node->GetChildrenCount()) {
+        path.pop_back();
+        continue;
+      }
+      Node* child = node->GetChildAt(next++);
+      if (child->GetField()) {
+        fields_.push_back(child->GetField());
+      }
+      path.emplace_back(child, 0);
+    }
+    fields_listed_ = true;
   }
-  return nullptr;
+  return fields_;
 }
 
 bool CFieldTree::SetField(const WideString& full_name,
@@ -553,6 +595,8 @@ bool CFieldTree::SetField(const WideString& full_name,
   }
 
   node->SetField(std::move(field));
+  // Inkbar: see Fields().
+  fields_listed_ = false;
   return true;
 }
 
@@ -679,7 +723,8 @@ RetainPtr<CPDF_Dictionary> CPDF_InteractiveForm::InitAcroFormDict(
 
 size_t CPDF_InteractiveForm::CountFields(const WideString& field_name) const {
   if (field_name.IsEmpty()) {
-    return field_tree_->GetRoot()->CountFields();
+    // Inkbar: see CFieldTree::Fields().
+    return field_tree_->Fields().size();
   }
 
   CFieldTree::Node* node = field_tree_->FindNode(field_name);
@@ -690,7 +735,9 @@ CPDF_FormField* CPDF_InteractiveForm::GetField(
     size_t index,
     const WideString& field_name) const {
   if (field_name.IsEmpty()) {
-    return field_tree_->GetRoot()->GetFieldAtIndex(index);
+    // Inkbar: see CFieldTree::Fields().
+    const std::vector<CPDF_FormField*>& fields = field_tree_->Fields();
+    return index < fields.size() ? fields[index] : nullptr;
   }
 
   CFieldTree::Node* node = field_tree_->FindNode(field_name);
@@ -886,10 +933,15 @@ RetainPtr<const CPDF_Dictionary> CPDF_InteractiveForm::ResolveCurrentDict(
 }
 
 // Inkbar: whether |object| has not been walked from |level| or a shallower
-// one yet; records |level| when so.
+// one yet; records |level| when so. |*first| says whether it had not been
+// walked at all.
 bool CPDF_InteractiveForm::WalkFrom(RetainPtr<const CPDF_Object> object,
-                                    int level) {
+                                    int level,
+                                    bool* first) {
   auto [it, inserted] = loaded_fields_.try_emplace(std::move(object), level);
+  if (first) {
+    *first = inserted;
+  }
   if (inserted) {
     return true;
   }
@@ -910,7 +962,11 @@ void CPDF_InteractiveForm::LoadField(
   // whose nodes list each other more than once doubled the work at every
   // level down to kMaxRecursion, and fields sharing one /Kids array walked it
   // once each. Walking again from a shallower level reaches what a walk
-  // cut off at kMaxRecursion missed, as upstream does.
+  // cut off at kMaxRecursion missed, as upstream does. A walk again adds no
+  // field: a dictionary is added as a terminal field on its first walk only.
+  // Adding it again reads its full name and finds the field and its controls
+  // already there, and fields under a long /Parent chain that many walks
+  // reach cost that read 33 times each.
   auto load = [this](auto& self,
                               RetainPtr<const CPDF_Dictionary> field_dict,
                               int nLevel) -> void {
@@ -924,7 +980,8 @@ void CPDF_InteractiveForm::LoadField(
     // promotions win over frozen base instances reached through base-held
     // references.
     field_dict = ResolveCurrentDict(std::move(field_dict));
-    if (!WalkFrom(field_dict, nLevel)) {
+    bool first = false;
+    if (!WalkFrom(field_dict, nLevel, &first)) {
       return;
     }
 
@@ -933,7 +990,9 @@ void CPDF_InteractiveForm::LoadField(
     RetainPtr<const CPDF_Array> kids =
         field_dict->GetArrayFor(pdfium::form_fields::kKids);
     if (!kids) {
-      AddTerminalField(std::move(field_dict));
+      if (first) {
+        AddTerminalField(std::move(field_dict));
+      }
       return;
     }
 
@@ -944,7 +1003,9 @@ void CPDF_InteractiveForm::LoadField(
 
     if (!pFirstKid->KeyExist(pdfium::form_fields::kT) &&
         !pFirstKid->KeyExist(pdfium::form_fields::kKids)) {
-      AddTerminalField(std::move(field_dict));
+      if (first) {
+        AddTerminalField(std::move(field_dict));
+      }
       return;
     }
     if (!WalkFrom(kids, nLevel)) {

@@ -25,6 +25,7 @@
 #include "core/fpdfapi/parser/cpdf_parser.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_security_handler.h"
+#include "core/fpdfapi/parser/cpdf_string.h"
 #include "core/fpdfdoc/cpdf_defaultappearance.h"
 #include "core/fpdfdoc/cpdf_formcontrol.h"
 #include "core/fpdfdoc/cpdf_formfield.h"
@@ -41,6 +42,8 @@ namespace {
 
 using inkbar::json::AppendHex;
 using inkbar::json::AppendText;
+using inkbar::links::PageFinder;
+using inkbar::report::AppendDecodedText;
 using inkbar::report::AppendFileName;
 using inkbar::report::AppendFileText;
 using inkbar::report::AppendKey;
@@ -55,12 +58,16 @@ using inkbar::report::Budget;
 using inkbar::report::EntryFor;
 using inkbar::report::kEntryCost;
 using inkbar::report::kItemCost;
+using inkbar::report::kMaxDecodeBytes;
 using inkbar::report::kMaxDepth;
 using inkbar::report::kMaxNumbers;
 using inkbar::report::kMaxReportBytes;
 using inkbar::report::kMaxTextBytes;
 
 constexpr size_t kMaxFields = 50000;
+// The most levels of /Parent CPDF_InteractiveForm::ReconcileWidget() climbs
+// from a widget the page sweep found.
+constexpr int kMaxSweepClimb = 32;
 // The most names, and the most nodes, read from the /Names /JavaScript tree.
 constexpr size_t kMaxNames = 50000;
 // Room left for the keys that close a report.
@@ -199,15 +206,143 @@ FieldWalk WalkFields(const CPDF_Array* fields) {
   return walk;
 }
 
+// The most bytes of /T one full name may hold, and the most all the names
+// costed may hold between them. PDFium keeps a name as text of 4 bytes a
+// character, in its field tree and again while it reads one, and the report
+// keeps the names it wrote to find /CO's entries by. Loading and reporting a
+// form grew the heap by about 7 bytes for each byte of name measured: 114 MB
+// for 256 names of 64 KB, 121 MB for 16,000 of 1 KB, and 216 MB to 244 MB
+// for 32 MB of names, so 16 MB is the most that stays under 200 MB. It is
+// also what a report writes: a form with more could not give all its names.
+// Names in real files are under 1 KB; 64 KB leaves room for any a person
+// wrote and keeps one name's copies under 1 MB.
+constexpr uint64_t kMaxNameBytes = 64 * 1024;
+constexpr uint64_t kMaxNamesBytes = 16 * 1024 * 1024;
+
+// What reading full names costs, and allowances of it.
+// CPDF_FormField::GetFullNameForDict() climbs /Parent and puts each /T in
+// front of the name so far, so the bytes of a /T are copied once for every
+// level from its dictionary down to the one named: a name costs that many
+// bytes of work and kLevelCost a level, of which kMaxDecodeBytes may be
+// spent, and its own bytes of the kMaxNamesBytes that may be held. A name
+// over kMaxNameBytes is refused. A dictionary's cost is worked out once, so
+// costing every dictionary of a file takes time in line with their number.
+class NameCost {
+ public:
+  // Takes the cost of |dict|'s full name. False, with the allowances spent,
+  // when the name is too long or less is left.
+  bool Take(const CPDF_Dictionary* dict) {
+    const Cost cost = Of(dict);
+    if (cost.name > kMaxNameBytes || cost.work > work_left_ ||
+        cost.name > held_left_) {
+      work_left_ = 0;
+      held_left_ = 0;
+      return false;
+    }
+    work_left_ -= cost.work;
+    held_left_ -= cost.name;
+    return true;
+  }
+  void Refill() {
+    work_left_ = kMaxDecodeBytes;
+    held_left_ = kMaxNamesBytes;
+  }
+
+ private:
+  static constexpr uint64_t kLevelCost = 16;
+  // More than any allowance: a cost is kept no larger.
+  static constexpr uint64_t kMost = kMaxDecodeBytes + 1;
+  struct Cost {
+    uint64_t work = 0;
+    uint64_t levels = 0;
+    // The bytes of /T the name holds.
+    uint64_t name = 0;
+  };
+
+  // The bytes of the /T CPDF_FormField reads as a name part: a string or a
+  // name, and only a string through a reference.
+  static uint64_t PartBytes(const CPDF_Dictionary* dict) {
+    RetainPtr<const CPDF_Object> part = dict->GetObjectFor("T");
+    if (part && part->IsReference()) {
+      part = part->GetDirect();
+      return part && part->IsString() ? part->GetString().GetLength() : 0;
+    }
+    return part && (part->IsString() || part->IsName())
+               ? part->GetString().GetLength()
+               : 0;
+  }
+
+  Cost Of(const CPDF_Dictionary* dict) {
+    // Up /Parent to the top, to a dictionary costed before or to one already
+    // on the way, where PDFium stops too.
+    std::vector<const CPDF_Dictionary*> path;
+    std::set<const CPDF_Dictionary*> on_path;
+    Cost cost;
+    bool loop = false;
+    const CPDF_Dictionary* level = dict;
+    while (level) {
+      const auto known = known_.find(level);
+      if (known != known_.end()) {
+        cost = known->second;
+        break;
+      }
+      if (!on_path.insert(level).second) {
+        loop = true;
+        break;
+      }
+      path.push_back(level);
+      level = level->GetDictFor("Parent").Get();
+    }
+    for (size_t i = path.size(); i > 0; --i) {
+      const uint64_t part = PartBytes(path[i - 1]);
+      cost.levels = std::min(cost.levels + 1, kMost);
+      cost.work = std::min(cost.work + part * cost.levels + kLevelCost, kMost);
+      cost.name = std::min(cost.name + part, kMost);
+      known_[path[i - 1]] = cost;
+    }
+    if (loop) {
+      // A name read from inside a loop of /Parent takes in all of it: each
+      // dictionary on the way costs what the first does.
+      for (const CPDF_Dictionary* each : path) {
+        known_[each] = cost;
+      }
+    }
+    return cost;
+  }
+
+  std::map<const CPDF_Dictionary*, Cost> known_;
+  uint64_t work_left_ = kMaxDecodeBytes;
+  uint64_t held_left_ = kMaxNamesBytes;
+};
+
 // Every dictionary in every page's /Annots, resolved as
 // epdf::SweepPageWidgets resolves them, so a control's widget dictionary is
 // found by the dictionary itself; its first place wins. Counts in
-// |*reconciled| the widgets the sweep would add to the form: those the field
-// tree does not hold that have /FT along /Parent, each once.
+// |*reconciled| the dictionaries the sweep would add to the form, each once:
+// the widgets the field tree does not hold that have /FT along /Parent, and
+// with each, as CPDF_InteractiveForm::ReconcileWidget() loads them, every
+// dictionary under the top of its /Parent chain (32 levels up at most) that
+// the field tree does not hold. Each /Kids array is read once, and none once
+// the count has passed kMaxFields. Takes the cost of each one's full name
+// from |names|, and clears |*names_fit| when it has too little left.
 Places SweepPlaces(CPDF_Document* doc,
                    const std::set<const CPDF_Dictionary*>& tree,
-                   size_t* reconciled) {
+                   size_t* reconciled,
+                   NameCost* names,
+                   bool* names_fit) {
   Places places;
+  // The dictionaries counted and the /Kids arrays read.
+  std::set<const CPDF_Dictionary*> swept;
+  std::set<const CPDF_Array*> arrays;
+  const auto count = [&](const CPDF_Dictionary* dict) {
+    if (tree.count(dict) || !swept.insert(dict).second) {
+      return false;
+    }
+    ++*reconciled;
+    *names_fit = *names_fit && names->Take(dict);
+    return true;
+  };
+  const auto full = [&] { return tree.size() + *reconciled > kMaxFields; };
   const int page_count = doc->GetPageCount();
   for (int i = 0; i < page_count; ++i) {
     RetainPtr<const CPDF_Dictionary> page = doc->GetPageDictionary(i);
@@ -229,8 +364,41 @@ Places SweepPlaces(CPDF_Document* doc,
       }
       if (annot->GetNameFor("Subtype") == "Widget" &&
           !tree.count(annot.Get()) &&
+          !swept.count(annot.Get()) &&
           CPDF_FormField::GetFieldAttrForDict(annot.Get(), "FT")) {
-        ++*reconciled;
+        // The top of the /Parent chain, as ReconcileWidget() climbs it.
+        const CPDF_Dictionary* top = annot.Get();
+        std::vector<const CPDF_Dictionary*> climbed = {top};
+        for (int level = 0; level < kMaxSweepClimb; ++level) {
+          RetainPtr<const CPDF_Dictionary> parent = top->GetDictFor("Parent");
+          if (!parent || std::find(climbed.begin(), climbed.end(),
+                                   parent.Get()) != climbed.end()) {
+            break;
+          }
+          climbed.push_back(parent.Get());
+          top = parent.Get();
+        }
+        // What the field tree holds it has read, and all below it.
+        std::vector<const CPDF_Dictionary*> stack;
+        if (!full() && count(top)) {
+          stack.push_back(top);
+        }
+        while (!stack.empty() && !full()) {
+          const CPDF_Dictionary* dict = stack.back();
+          stack.pop_back();
+          RetainPtr<const CPDF_Array> kids = dict->GetArrayFor("Kids");
+          if (!kids || !arrays.insert(kids.Get()).second) {
+            continue;
+          }
+          for (size_t k = 0; k < kids->size() && !full(); ++k) {
+            RetainPtr<const CPDF_Dictionary> kid = kids->GetDictAt(k);
+            if (kid && count(kid.Get())) {
+              stack.push_back(kid.Get());
+            }
+          }
+        }
+        // A widget its parent does not list is loaded by itself.
+        count(annot.Get());
       }
     }
   }
@@ -487,7 +655,7 @@ void AppendFieldList(std::string* out,
 // a named one's bytes cut at kMaxTextBytes / 2; written whole, or null when
 // |budget| cannot take it.
 void AppendDestination(std::string* out,
-                       CPDF_Document* doc,
+                       PageFinder* pages,
                        const CPDF_Object* dest,
                        Budget* budget,
                        bool* cut) {
@@ -499,7 +667,7 @@ void AppendDestination(std::string* out,
     return;
   }
   std::string written;
-  inkbar::links::AppendLocalDest(&written, doc, dest);
+  inkbar::links::AppendLocalDest(&written, pages, dest, cut);
   if (!budget->Take(written.size())) {
     *cut = true;
     out->append("null");
@@ -553,7 +721,7 @@ void AppendSubmit(std::string* out,
 
 // "s" and what the action of that kind holds, as keys of an action's object.
 void AppendActionKeys(std::string* out,
-                      CPDF_Document* doc,
+                      PageFinder* pages,
                       const CPDF_Dictionary* action,
                       Budget* budget,
                       bool* cut) {
@@ -601,7 +769,7 @@ void AppendActionKeys(std::string* out,
     out->append(std::to_string(action->GetIntegerFor("Flags")));
   } else if (s == "GoTo") {
     if (RetainPtr<const CPDF_Object> d = EntryFor(action, "D")) {
-      AppendDestination(out, doc, d.Get(), budget, cut);
+      AppendDestination(out, pages, d.Get(), budget, cut);
     }
   } else if (s == "SubmitForm") {
     AppendSubmit(out, action, budget, cut);
@@ -615,7 +783,7 @@ void AppendActionKeys(std::string* out,
 // holds no action. Each action is charged kEntryCost; an array is read at
 // most kMaxChain + 1 entries far.
 void AppendNextActions(std::string* out,
-                       CPDF_Document* doc,
+                       PageFinder* pages,
                        const CPDF_Dictionary* action,
                        Budget* budget,
                        bool* cut) {
@@ -664,7 +832,7 @@ void AppendNextActions(std::string* out,
       list.push_back(',');
     }
     list.push_back('{');
-    AppendActionKeys(&list, doc, dict, budget, cut);
+    AppendActionKeys(&list, pages, dict, budget, cut);
     list.push_back('}');
     ++written;
     push_next(dict);
@@ -680,7 +848,7 @@ void AppendNextActions(std::string* out,
 // The widget's own /A when it is a dictionary, with the actions of its /Next
 // chain; else its /Dest, when it has one.
 void AppendAction(std::string* out,
-                  CPDF_Document* doc,
+                  PageFinder* pages,
                   const CPDF_Dictionary* widget,
                   Budget* budget,
                   bool* cut) {
@@ -688,14 +856,14 @@ void AppendAction(std::string* out,
   const CPDF_Dictionary* action = a ? a->AsDictionary() : nullptr;
   if (!action) {
     if (RetainPtr<const CPDF_Object> dest = EntryFor(widget, "Dest")) {
-      AppendDestination(out, doc, dest.Get(), budget, cut);
+      AppendDestination(out, pages, dest.Get(), budget, cut);
     }
     return;
   }
   AppendNextKey(out, "action");
   out->push_back('{');
-  AppendActionKeys(out, doc, action, budget, cut);
-  AppendNextActions(out, doc, action, budget, cut);
+  AppendActionKeys(out, pages, action, budget, cut);
+  AppendNextActions(out, pages, action, budget, cut);
   out->push_back('}');
 }
 
@@ -965,7 +1133,7 @@ void AppendIndices(std::string* out,
 
 // Returns whether it cut anything.
 bool AppendWidget(std::string* out,
-                  CPDF_Document* doc,
+                  PageFinder* pages,
                   const CPDF_FormControl* control,
                   const CPDF_Dictionary* field_dict,
                   bool toggle,
@@ -992,8 +1160,16 @@ bool AppendWidget(std::string* out,
     AppendNextKey(out, "onState");
     AppendFileName(out, control->GetOnStateName(), budget, &cut);
     AppendNextKey(out, "exportValue");
-    AppendWideText(out, control->GetExportValue(), kMaxTextBytes, budget,
-                   &cut);
+    // The bytes CPDF_FormControl::GetExportValue() decodes, of which only
+    // the start of a long string is read.
+    const CPDF_FormField* field = control->GetField();
+    ByteString on = control->GetOnStateName();
+    RetainPtr<const CPDF_Array> opt = ToArray(field->GetFieldAttr("Opt"));
+    if (opt) {
+      on = opt->GetByteStringAt(field->GetControlIndex(control));
+    }
+    AppendDecodedText(out, on.IsEmpty() ? ByteString("Yes") : on,
+                      kMaxTextBytes, budget, &cut);
   }
   inkbar::report::AppendBorder(out, widget, budget, &cut);
   AppendMk(out, widget, budget, &cut);
@@ -1039,9 +1215,9 @@ bool AppendWidget(std::string* out,
       AppendFileName(out, value->GetString(), budget, &cut);
     }
   }
-  AppendWidgetFont(out, doc, widget, budget, &cut);
+  AppendWidgetFont(out, pages->doc(), widget, budget, &cut);
   AppendWidgetScripts(out, widget, reader, &cut);
-  AppendAction(out, doc, widget, budget, &cut);
+  AppendAction(out, pages, widget, budget, &cut);
   if (cut) {
     AppendNextKey(out, "truncated");
     out->append("true");
@@ -1050,10 +1226,30 @@ bool AppendWidget(std::string* out,
   return cut;
 }
 
+// The text of entry |index| of /Opt, or of that entry's own entry |sub| when
+// it is an array, as CPDF_FormField::GetOptionValue() and GetOptionLabel()
+// read it: a string's, and empty for anything else. Only the start of a long
+// string is read.
+void AppendOption(std::string* out,
+                  const CPDF_Array* options,
+                  size_t index,
+                  size_t sub,
+                  Budget* budget,
+                  bool* cut) {
+  RetainPtr<const CPDF_Object> option =
+      options ? options->GetDirectObjectAt(index) : nullptr;
+  if (const CPDF_Array* pair = option ? option->AsArray() : nullptr) {
+    option = pair->GetDirectObjectAt(sub);
+  }
+  const CPDF_String* string = option ? option->AsString() : nullptr;
+  AppendDecodedText(out, string ? string->GetString() : ByteString(),
+                    kMaxTextBytes, budget, cut);
+}
+
 // Writes as much of the field as |budget| allows, and says "truncated" when
 // it cut anything; returns whether it did.
 bool AppendField(std::string* out,
-                 CPDF_Document* doc,
+                 PageFinder* pages,
                  CPDF_FormField* field,
                  bool recovered,
                  const Places& places,
@@ -1092,6 +1288,8 @@ bool AppendField(std::string* out,
   if (type == CPDF_FormField::kComboBox || type == CPDF_FormField::kListBox) {
     AppendNextKey(out, "options");
     out->push_back('[');
+    RetainPtr<const CPDF_Array> options =
+        ToArray(CPDF_FormField::GetFieldAttrForDict(dict, "Opt"));
     const int count = field->CountOptions();
     for (int i = 0; i < count; ++i) {
       if (!budget->Take(kItemCost)) {
@@ -1103,11 +1301,9 @@ bool AppendField(std::string* out,
       }
       out->push_back('{');
       AppendKey(out, "exportValue");
-      AppendWideText(out, field->GetOptionValue(i), kMaxTextBytes, budget,
-                     &cut);
+      AppendOption(out, options.Get(), i, 0, budget, &cut);
       AppendNextKey(out, "displayValue");
-      AppendWideText(out, field->GetOptionLabel(i), kMaxTextBytes, budget,
-                     &cut);
+      AppendOption(out, options.Get(), i, 1, budget, &cut);
       out->push_back('}');
     }
     out->push_back(']');
@@ -1179,7 +1375,7 @@ bool AppendField(std::string* out,
     }
     first = false;
     // A field with a cut widget is cut too.
-    if (AppendWidget(out, doc, control, dict, toggle, choice, places,
+    if (AppendWidget(out, pages, control, dict, toggle, choice, places,
                      reader)) {
       cut = true;
     }
@@ -1384,7 +1580,9 @@ void AppendDocumentScripts(std::string* out,
 // field's own entry writes it and present when the file has it. Charged
 // kEntryCost and what it writes. Sets |*truncated| when it cut anything, and
 // returns false once the budget is spent: the list ends there.
-// |name| gives the full name; it is asked only of a dictionary listed.
+// |name| gives the full name, or false when it is not read; it is asked only
+// of a dictionary listed. A name not read is written empty and cuts the
+// entry. A cut entry ends the list, whatever cut it.
 template <typename Name>
 bool AppendSignature(std::string* out,
                      const Name& name,
@@ -1415,7 +1613,10 @@ bool AppendSignature(std::string* out,
   }
   out->push_back('{');
   AppendKey(out, "field");
-  AppendWideText(out, name(), kMaxTextBytes, budget, &cut);
+  WideString full_name;
+  const bool named = name(&full_name);
+  cut = !named;
+  AppendWideText(out, full_name, kMaxTextBytes, budget, &cut);
   if (has_signature) {
     AppendNextKey(out, "signature");
     AppendReferences(out, signature->AsDictionary(), budget, &cut);
@@ -1438,8 +1639,8 @@ bool AppendSignature(std::string* out,
   }
   *first = false;
   *truncated = *truncated || cut;
-  // An entry the budget cut ends the list.
-  return !budget->spent();
+  // A cut entry ends the list.
+  return !cut;
 }
 
 }  // namespace
@@ -1467,6 +1668,7 @@ char* INK_Form(FPDF_DOCUMENT doc) {
   // /CO and the closing keys, so /CO always fits.
   Budget budget(kMaxReportBytes / 2);
   ScriptReader reader(&budget);
+  PageFinder finder(pdf);
   AppendTextFor(&out, EntryFor(acro_form.Get(), "DA").Get(), "da", &budget,
                 &truncated);
   if (const CPDF_Number* q = ToNumber(EntryFor(acro_form.Get(), "Q").Get())) {
@@ -1487,16 +1689,29 @@ char* INK_Form(FPDF_DOCUMENT doc) {
       acro_form ? acro_form->GetArrayFor("Fields").Get() : nullptr);
   truncated = truncated || tree.too_deep;
   size_t reconciled = 0;
-  const Places places = SweepPlaces(pdf, tree.seen, &reconciled);
-  // PDFium's field tree takes time that grows with the square of what it
-  // loads, about 19 s for 50,000 fields, so above that it is not loaded.
-  const bool too_large =
-      tree.too_many || tree.seen.size() + reconciled > kMaxFields;
+  NameCost names;
+  bool names_fit = true;
+  const Places places =
+      SweepPlaces(pdf, tree.seen, &reconciled, &names, &names_fit);
   RetainPtr<const CPDF_Array> root_fields =
       acro_form ? acro_form->GetArrayFor("Fields") : nullptr;
   // For a form too large to load the walk gives only the signatures of its
   // first 50,000 dictionaries; "tooLarge" says so, and "truncated" does not.
   const FieldWalk walk = WalkFields(root_fields.Get());
+  // PDFium reads the full name of every field it loads, as it adds the
+  // field, and the report reads each again.
+  for (size_t i = 0; i < walk.order.size() && names_fit; ++i) {
+    names_fit = names.Take(walk.order[i].Get());
+  }
+  // A form of more dictionaries than a report could list several times
+  // over is not loaded; nor is one when the names of what it would load
+  // cost more than the allowance.
+  const bool too_large = tree.too_many ||
+                         tree.seen.size() + reconciled > kMaxFields ||
+                         !names_fit;
+  // The names read from here on, of signatures a form too large gives and of
+  // /CO's entries, have the allowance again.
+  names.Refill();
   truncated = truncated || (walk.cut && !too_large);
   // As EPDFForm_LoadModel: the declared tree, then the page sweep.
   std::unique_ptr<CPDF_InteractiveForm> form;
@@ -1522,14 +1737,25 @@ char* INK_Form(FPDF_DOCUMENT doc) {
       CPDF_FormField* field = form->GetField(i, WideString());
       if (field) {
         stop = !AppendSignature(
-            &out, [field] { return field->GetFullName(); },
+            &out,
+            [field](WideString* name) {
+              *name = field->GetFullName();
+              return true;
+            },
             field->GetFieldDict().Get(), &budget, &first, &truncated);
       }
     }
     for (size_t i = 0; too_large && i < walk.order.size() && !stop; ++i) {
       const CPDF_Dictionary* dict = walk.order[i].Get();
       stop = !AppendSignature(
-          &out, [dict] { return CPDF_FormField::GetFullNameForDict(dict); },
+          &out,
+          [dict, &names](WideString* name) {
+            if (!names.Take(dict)) {
+              return false;
+            }
+            *name = CPDF_FormField::GetFullNameForDict(dict);
+            return true;
+          },
           dict, &budget, &first, &truncated);
     }
   }
@@ -1537,6 +1763,8 @@ char* INK_Form(FPDF_DOCUMENT doc) {
 
   AppendNextKey(&out, "fields");
   out.push_back('[');
+  // Each written field's index in "fields", by its full name: at most
+  // kMaxNamesBytes of names, at 4 bytes a character.
   std::map<WideString, int> index_of;
   std::string groups = "[";
   if (!too_large) {
@@ -1559,7 +1787,7 @@ char* INK_Form(FPDF_DOCUMENT doc) {
       }
       const CPDF_Dictionary* dict = field->GetFieldDict().Get();
       // A cut field cuts the report.
-      if (AppendField(&out, pdf, field, !declared.count(dict), places, walk,
+      if (AppendField(&out, &finder, field, !declared.count(dict), places, walk,
                       &reader)) {
         truncated = true;
       }
@@ -1650,9 +1878,16 @@ char* INK_Form(FPDF_DOCUMENT doc) {
     }
     RetainPtr<const CPDF_Dictionary> entry =
         ToDictionary(co->GetDirectObjectAt(i));
-    const auto it = entry ? index_of.find(CPDF_FormField::GetFullNameForDict(
-                                entry.Get()))
-                          : index_of.end();
+    // No name is read when no field is listed to find by it, nor once the
+    // names of the entries have cost the allowance: the entry is -1 then.
+    auto it = index_of.end();
+    if (entry && !index_of.empty()) {
+      if (names.Take(entry.Get())) {
+        it = index_of.find(CPDF_FormField::GetFullNameForDict(entry.Get()));
+      } else {
+        truncated = true;
+      }
+    }
     out.append(std::to_string(it != index_of.end() ? it->second : -1));
     AppendRef(&refs, co->GetObjectAt(i).Get());
   }

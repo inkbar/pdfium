@@ -305,6 +305,13 @@ std::optional<size_t> DecodeCost(const DecoderArray& decoders,
   return cost;
 }
 
+// A filter that turns text into bytes and gives no more than 4 for each
+// byte it reads.
+bool IsAsciiFilter(const ByteString& filter) {
+  return filter == "ASCII85Decode" || filter == "A85" ||
+         filter == "ASCIIHexDecode" || filter == "AHx";
+}
+
 // Whether PDFium inflates a stream with |filter| and |params| and does
 // nothing else to it: FlateDecode with no /DecodeParms dictionary, or with
 // one PDFium accepts whose /Predictor it reads as none.
@@ -366,6 +373,66 @@ void AppendWideText(std::string* out,
   }
 }
 
+namespace {
+
+// The first bytes of |bytes| that are read as text for |limit| written
+// bytes: at most 2 * |limit| + 4, which |limit| written bytes never need more
+// than unless language escapes fill the string. A longer string is read to
+// there.
+ByteString TextStart(const ByteString& bytes, size_t limit) {
+  const size_t all = std::numeric_limits<size_t>::max();
+  const size_t most = limit <= (all - 4) / 2 ? 2 * limit + 4 : all;
+  const size_t read = WholeTextPrefix(bytes, most);
+  return read < bytes.GetLength() ? bytes.First(read) : bytes;
+}
+
+// Writes the text of |start|, what TextStart() read of a string; |whole|
+// says that was all of it.
+void AppendTextStart(std::string* out,
+                     const ByteString& start,
+                     bool whole,
+                     size_t limit,
+                     Budget* budget,
+                     bool* cut) {
+  const size_t read = start.GetLength();
+  const size_t before = budget->left();
+  AppendWideText(out, PDF_DecodeText(start.unsigned_span()), limit, budget,
+                 cut);
+  if (!whole) {
+    *cut = true;
+  }
+  // A quarter of the bytes read is taken when the text written was less,
+  // which only language escapes make it: text without them writes at least
+  // that much.
+  const size_t taken = before - budget->left();
+  if (read / 4 > taken && !budget->Take(read / 4 - taken)) {
+    *cut = true;
+  }
+}
+
+}  // namespace
+
+void AppendDecodedText(std::string* out,
+                       const ByteString& bytes,
+                       size_t limit,
+                       Budget* budget,
+                       bool* cut) {
+  if (bytes.IsEmpty()) {
+    out->append("\"\"");
+    return;
+  }
+  if (budget->left() == 0) {
+    // Decode nothing once the budget is spent.
+    budget->Spend();
+    *cut = true;
+    out->append("\"\"");
+    return;
+  }
+  const ByteString start = TextStart(bytes, limit);
+  AppendTextStart(out, start, start.GetLength() == bytes.GetLength(), limit,
+                  budget, cut);
+}
+
 void AppendFileText(std::string* out,
                     const ByteString& bytes,
                     size_t limit,
@@ -378,28 +445,10 @@ void AppendFileText(std::string* out,
     out->append("\"\"");
     return;
   }
-  // At most 2 * |limit| + 4 bytes are read as text: |limit| written bytes
-  // never need more unless language escapes fill the string. A longer string
-  // is read to there and cut.
-  const size_t length = bytes.GetLength();
-  const size_t all = std::numeric_limits<size_t>::max();
-  const size_t most = limit <= (all - 4) / 2 ? 2 * limit + 4 : all;
-  const size_t read = WholeTextPrefix(bytes, most);
-  const ByteString start = read < length ? bytes.First(read) : bytes;
+  const ByteString start = TextStart(bytes, limit);
   if (IsText(start)) {
-    const size_t before = budget->left();
-    AppendWideText(out, PDF_DecodeText(start.unsigned_span()), limit, budget,
-                   cut);
-    if (read < length) {
-      *cut = true;
-    }
-    // A quarter of the bytes read is taken when the text written was less,
-    // which only language escapes make it: text without them writes at
-    // least that much.
-    const size_t taken = before - budget->left();
-    if (read / 4 > taken && !budget->Take(read / 4 - taken)) {
-      *cut = true;
-    }
+    AppendTextStart(out, start, start.GetLength() == bytes.GetLength(), limit,
+                    budget, cut);
     return;
   }
   const size_t room = std::min(limit, budget->left());
@@ -656,14 +705,12 @@ bool ScriptReader::Work(size_t units) {
   return true;
 }
 
-const WideString& ScriptReader::Decode(const CPDF_Dictionary* action,
-                                       bool* cut) {
+const WideString& ScriptReader::Text(const CPDF_Object* js, bool* cut) {
   static const WideString* const kEmpty = new WideString();
-  RetainPtr<const CPDF_Object> js = action->GetDirectObjectFor("JS");
   if (!js || !(js->IsString() || js->IsStream())) {
     return *kEmpty;
   }
-  auto it = decoded_.find(js.Get());
+  auto it = decoded_.find(js);
   if (it != decoded_.end()) {
     *cut = *cut || it->second.cut;
     return it->second.text;
@@ -697,7 +744,7 @@ const WideString& ScriptReader::Decode(const CPDF_Dictionary* action,
     decoded_left_ -= decoded.text.GetLength() * sizeof(wchar_t);
   }
   *cut = *cut || decoded.cut;
-  return decoded_.emplace(js.Get(), std::move(decoded)).first->second.text;
+  return decoded_.emplace(js, std::move(decoded)).first->second.text;
 }
 
 DataVector<uint8_t> ScriptReader::StoredBytes(const CPDF_Stream* stream,
@@ -748,38 +795,76 @@ DataVector<uint8_t> ScriptReader::StreamBytes(const CPDF_Stream* stream,
     return DataVector<uint8_t>();
   }
   auto acc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(stream));
-  if (decoders.value().size() == 1 &&
-      IsPlainFlate(decoders.value().front().first,
-                   decoders.value().front().second.Get())) {
+  // A plain FlateDecode, alone or after ASCII85Decode and ASCIIHexDecode
+  // filters, is decoded here: the ASCII filters by PDFium's decoders, which
+  // give at most 4 bytes for each they read, and the inflating with a cap.
+  const DecoderArray& chain = decoders.value();
+  bool inflated_here =
+      IsPlainFlate(chain.back().first, chain.back().second.Get());
+  for (size_t i = 0; i + 1 < chain.size() && inflated_here; ++i) {
+    inflated_here = IsAsciiFilter(chain[i].first);
+  }
+  if (inflated_here) {
     acc->LoadAllDataRaw();
-    pdfium::span<const uint8_t> raw = acc->GetSpan();
+    const pdfium::span<const uint8_t> raw = acc->GetSpan();
+    pdfium::span<const uint8_t> input = raw;
+    DataVector<uint8_t> stage;
+    // As PDFium does: a filter that fails leaves the stream its stored bytes.
+    bool failed = false;
+    for (size_t i = 0; i + 1 < chain.size() && !failed; ++i) {
+      // Charged before it is decoded, 4 more for a last group cut short.
+      const size_t growth = Growth(chain[i].first);
+      if (decode_left_ < 4 || input.size() > (decode_left_ - 4) / growth) {
+        decode_left_ = 0;
+        *cut = true;
+        return DataVector<uint8_t>();
+      }
+      decode_left_ -= input.size() * growth + 4;
+      fxcodec::DataAndBytesConsumed decoded = growth == 1 ? HexDecode(input)
+                                                          : A85Decode(input);
+      failed = decoded.bytes_consumed == FX_INVALID_OFFSET;
+      stage = std::move(decoded.data);
+      input = stage;
+    }
+    const size_t room = std::min(kMaxScriptStreamBytes, decode_left_);
     bool more = false;
-    DataVector<uint8_t> bytes = InflateFirst(raw, limit, &more);
+    DataVector<uint8_t> bytes;
+    if (!failed && room > 0) {
+      bytes = InflateFirst(input, room, &more);
+    }
     if (bytes.empty()) {
-      // As PDFium does: a stream that inflates to nothing keeps its stored
+      // As PDFium does: a stream that decodes to nothing keeps its stored
       // bytes, which are charged already.
-      if (raw.size() > limit) {
-        raw = raw.first(limit);
+      pdfium::span<const uint8_t> kept = raw;
+      if (kept.size() > limit) {
+        kept = kept.first(limit);
         *cut = true;
       }
-      return DataVector<uint8_t>(raw.begin(), raw.end());
+      return DataVector<uint8_t>(kept.begin(), kept.end());
     }
     *cut = *cut || more;
     decode_left_ -= bytes.size();
     return bytes;
   }
   // PDFium's stream reader runs these filters to the end with no cap, so the
-  // stream is decoded only when no stage of it can pass the limit, and it is
-  // charged the most its stages can produce before it is decoded.
+  // stream is decoded only when what every stage of it could produce fits
+  // what the allowance has left, and it is charged that before it is
+  // decoded. Of what it gives, the first kMaxScriptStreamBytes are kept.
   std::optional<size_t> cost =
-      DecodeCost(decoders.value(), raw_size, limit, decode_left_);
+      DecodeCost(decoders.value(), raw_size, decode_left_, decode_left_);
   if (!cost.has_value()) {
     *cut = true;
     return DataVector<uint8_t>();
   }
   decode_left_ -= cost.value();
   acc->LoadAllDataFiltered();
-  return acc->DetachData();
+  DataVector<uint8_t> bytes = acc->DetachData();
+  if (bytes.size() > kMaxScriptStreamBytes) {
+    bytes.resize(kMaxScriptStreamBytes);
+    bytes.shrink_to_fit();
+    *cut = true;
+  }
+  return bytes;
 }
 
 const std::vector<WideString>& ScriptReader::Sources(const CPDF_Object* action,
@@ -833,7 +918,8 @@ const std::vector<WideString>& ScriptReader::Sources(const CPDF_Object* action,
       continue;
     }
     if (dict->GetNameFor("S") == "JavaScript") {
-      chain.sources.push_back(Decode(dict, &chain.cut));
+      chain.sources.push_back(
+          Text(dict->GetDirectObjectFor("JS").Get(), &chain.cut));
     }
     RetainPtr<const CPDF_Object> next = dict->GetObjectFor("Next");
     if (next) {

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -242,6 +243,11 @@ bool DetachWidgetFromAcroForm(CPDF_Document* doc,
     changed |= RemoveDictFromArray(kids.Get(), widget_dict);
   }
 
+  // Inkbar: a /Parent chain that comes back to a dictionary already climbed
+  // has no top, and the climb did not end. It stops there, and each emptied
+  // dictionary of the chain is taken out of /Fields, as the top of a chain
+  // that ends is: none of them holds a widget any more.
+  std::set<const CPDF_Dictionary*> climbed = {widget_dict, parent.Get()};
   RetainPtr<CPDF_Dictionary> current = parent;
   while (current) {
     RetainPtr<CPDF_Array> current_kids = current->GetMutableArrayFor("Kids");
@@ -251,6 +257,15 @@ bool DetachWidgetFromAcroForm(CPDF_Document* doc,
 
     RetainPtr<CPDF_Dictionary> next_parent =
         current->GetMutableDictFor("Parent");
+    if (next_parent && !climbed.insert(next_parent.Get()).second) {
+      RetainPtr<CPDF_Array> fields = GetAcroFormFields(doc);
+      for (const CPDF_Dictionary* emptied : climbed) {
+        if (fields) {
+          changed |= RemoveDictFromArray(fields.Get(), emptied);
+        }
+      }
+      break;
+    }
     if (next_parent) {
       RetainPtr<CPDF_Array> parent_kids =
           next_parent->GetMutableArrayFor("Kids");

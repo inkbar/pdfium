@@ -674,6 +674,59 @@ function buildPdf(bodies, trailer = '') {
   return Buffer.concat(parts)
 }
 
+// The same file with every object that is not a stream inside one Flate
+// object stream, and a cross-reference stream: an object there can be far
+// longer than the file.
+function compressedPdf(bodies) {
+  const count = bodies.length
+  const buffers = bodies.map((body) => (Buffer.isBuffer(body) ? body : Buffer.from(body, 'latin1')))
+  const outside = buffers.map((body) => body.includes('\nstream\n'))
+  const numbers = buffers.map((_, i) => i + 1).filter((_, i) => !outside[i])
+  const inside = buffers.filter((_, i) => !outside[i])
+  let at = 0
+  const index = `${numbers
+    .map((number, i) => {
+      const entry = `${number} ${at}`
+      at += inside[i].length + 1
+      return entry
+    })
+    .join(' ')}\n`
+  const packed = deflateSync(Buffer.concat([Buffer.from(index), ...inside.flatMap((body) => [body, Buffer.from('\n')])]))
+  const parts = [Buffer.from('%PDF-1.7\n')]
+  let length = parts[0].length
+  // Each object's cross-reference entry: its type and two fields.
+  const entries = [[0, 0, 65535]]
+  const put = (number, body) => {
+    entries[number] = [1, length, 0]
+    const piece = Buffer.concat([Buffer.from(`${number} 0 obj\n`), body, Buffer.from('\nendobj\n')])
+    parts.push(piece)
+    length += piece.length
+  }
+  buffers.forEach((body, i) => {
+    if (outside[i]) put(i + 1, body)
+  })
+  put(count + 1, Buffer.concat([Buffer.from(`<< /Type /ObjStm /N ${numbers.length} /First ${index.length} /Filter /FlateDecode /Length ${packed.length} >>\nstream\n`), packed, Buffer.from('\nendstream')]))
+  numbers.forEach((number, i) => {
+    entries[number] = [2, count + 1, i]
+  })
+  entries[count + 2] = [1, length, 0]
+  const table = Buffer.alloc(entries.length * 9)
+  entries.forEach(([type, first, second], i) => {
+    table.writeUInt8(type, i * 9)
+    table.writeUInt32BE(first, i * 9 + 1)
+    table.writeUInt32BE(second, i * 9 + 5)
+  })
+  const rows = deflateSync(table)
+  parts.push(
+    Buffer.concat([
+      Buffer.from(`${count + 2} 0 obj\n<< /Type /XRef /Size ${count + 3} /W [1 4 4] /Root 1 0 R /Filter /FlateDecode /Length ${rows.length} >>\nstream\n`),
+      rows,
+      Buffer.from(`\nendstream\nendobj\nstartxref\n${length}\n%%EOF\n`),
+    ]),
+  )
+  return Buffer.concat(parts)
+}
+
 // A stream object: |dict| entries, |data| Flate-compressed unless |plain|.
 function streamObject(dict, data, plain = false) {
   const raw = Buffer.isBuffer(data) ? data : Buffer.from(data, 'latin1')
@@ -3740,11 +3793,22 @@ function type3Pdf(content, differences, names, { fontExtra = '', extra = [] } = 
 // page's annotations, its links, the outline and named destinations.
 
 // The JSON at |ptr|, freed with INK_Json_Free, or null for NULL.
+// In a form report's "signatures" a cut entry is the last: the list ends
+// there. Checked on every report read.
+function cutEntryLast(report) {
+  if (Array.isArray(report?.signatures)) {
+    const cut = report.signatures.findIndex((entry) => entry.truncated)
+    assert.ok(cut === -1 || cut === report.signatures.length - 1, `signature ${cut} of ${report.signatures.length} is cut and not the last`)
+    assert.ok(cut === -1 || report.truncated === true, 'a cut signature in a report that is not')
+  }
+  return report
+}
+
 function takeJson(ptr) {
   if (!ptr) return null
   const text = cString(ptr)
   m._INK_Json_Free(ptr)
-  return JSON.parse(text)
+  return cutEntryLast(JSON.parse(text))
 }
 
 const hex = (text) => Buffer.from(text, 'latin1').toString('hex')
@@ -4862,16 +4926,32 @@ function scriptReports(pdf, within, what) {
   assert.equal(scripts.truncated, false, 'an ordinary script was marked cut')
   assert.deepEqual(form.fields[0].widgets[0].scripts, scripts.documentActions)
   assert.deepEqual([form.fields[0].widgets[0].truncated, form.truncated], [undefined, false])
-  // The same predictor and chain over stored bytes that could decode past the
-  // cap (stored size times 1,032 for Flate): not decoded, empty and cut.
+  // The same chain over more stored bytes is inflated here, with a cap, and
+  // the same predictor is PDFium's to decode while the most its stages could
+  // give (stored size times 1,032 for Flate) fits the 64 MB allowance.
   for (const stream of [
     streamObject('/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 100 >>', deflateSync(rows(script)), true),
     streamObject('/Filter [/ASCIIHexDecode /FlateDecode]', Buffer.from(`${packed.toString('hex')}>`), true),
   ]) {
-    const [cutScripts, cutForm] = scriptReports(scriptsPdf([stream]), 2000, 'a stream PDFium would decode whole')
-    assert.deepEqual([cutScripts.documentActions, cutScripts.truncated], [{ k0: [''] }, true])
-    assert.deepEqual([cutForm.fields[0].widgets[0].scripts, cutForm.fields[0].widgets[0].truncated, cutForm.truncated], [{ k0: [''] }, true, true])
+    const [wholeScripts, wholeForm] = scriptReports(scriptsPdf([stream]), 2000, 'a stream of 16 KB stored')
+    assert.deepEqual([wholeScripts.documentActions, wholeScripts.truncated], [{ k0: [script] }, false])
+    assert.deepEqual([wholeForm.fields[0].widgets[0].scripts, wholeForm.fields[0].widgets[0].truncated, wholeForm.truncated], [{ k0: [script] }, undefined, false])
   }
+  // A predictor over stored bytes that could decode past the allowance: not
+  // decoded, empty and cut. 64 KB of zeros inflate to 64 MB.
+  const zeros = deflateSync(Buffer.alloc(63 * 1024 * 1024), { level: 9 })
+  const filled = Buffer.concat([zeros, Buffer.alloc(66000 - zeros.length)])
+  assert.ok(filled.length * 1032 > 64 * 1024 * 1024, `${zeros.length} bytes stored`)
+  const [cutScripts, cutForm] = scriptReports(scriptsPdf([streamObject('/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 100 >>', filled, true)]), 2000, 'a stream PDFium would decode whole')
+  assert.deepEqual([cutScripts.documentActions, cutScripts.truncated], [{ k0: [''] }, true])
+  assert.deepEqual([cutForm.fields[0].widgets[0].scripts, cutForm.fields[0].widgets[0].truncated, cutForm.truncated], [{ k0: [''] }, true, true])
+  // The most PDFium is given: stored bytes that inflate to 63 MB, of which
+  // the first 16 MB become text and 4 MB a source, each NUL written in 6
+  // bytes.
+  const most = zeros.length * 1032 <= 64 * 1024 * 1024 - zeros.length ? zeros : null
+  assert.ok(most, `${zeros.length} bytes stored`)
+  const [mostScripts] = scriptReports(scriptsPdf([streamObject('/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 100 >>', most, true)]), 3000, 'a predicted stream of 63 MB')
+  assert.deepEqual([mostScripts.documentActions.k0[0].length, mostScripts.truncated], [Math.floor((4 * 1024 * 1024) / 6), true])
 }
 
 {
@@ -7599,6 +7679,808 @@ const without = (entry, ...keys) => Object.fromEntries(Object.entries(entry).fil
     assert.ok(Date.now() - started < 3000, `an object that does not parse took ${Date.now() - started} ms`)
     assert.deepEqual([annots.length, truncated, annots[0].contents, annots[0].keys.length], [2000, false, undefined, 18])
   })
+}
+
+// Report text read within bounds: a link's /JS, an outline's titles, a
+// form's names, options and export values, and the bytes a links or outline
+// report writes.
+{
+  const MB = 1024 * 1024
+  // A text string of |bytes| bytes of language escapes after its byte order
+  // mark: it decodes to nothing.
+  const escapes = (bytes) => `<feff${'001b'.repeat(bytes / 2)}>`
+  const letters = (count) => `(${'a'.repeat(count)})`
+  const refs = (first, count) => Array.from({ length: count }, (_, i) => `${first + i} 0 R`).join(' ')
+  // A catalog, a page tree and a page; objects follow from 4.
+  const head = (page = '', catalog = '') => [
+    `<< /Type /Catalog /Pages 2 0 R ${catalog} >>`,
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] ${page} >>`,
+  ]
+  const links = (mod, doc) => mod._INK_Links_Page(doc, 0)
+  const outline = (mod, doc) => mod._INK_Outline(doc)
+  const form = (mod, doc) => mod._INK_Form(doc)
+  const check = (label, text, took, within, grew) => {
+    if (process.env.SMOKE_TIMINGS) console.log(`${label}: ${took} ms${grew === undefined ? '' : `, heap grew ${Math.round(grew / MB)} MB`}, ${text.length} bytes`)
+    assert.ok(took < within, `${label} took ${took} ms`)
+    assert.ok(Buffer.byteLength(text) <= 16 * MB, `${label} wrote ${text.length} bytes`)
+    return cutEntryLast(JSON.parse(text))
+  }
+  // The report |call| gives of |pdf|, checked to return within |within| ms
+  // and to write no more than a report may.
+  const timed = (label, pdf, call, within = 2000) =>
+    withPdf(pdf, (doc) => {
+      const started = Date.now()
+      const ptr = call(m, doc)
+      const took = Date.now() - started
+      const text = cString(ptr)
+      m._INK_Json_Free(ptr)
+      return check(label, text, took, within)
+    })
+  // The same in a module of its own, whose heap may grow by |most| MB.
+  const held = async (label, pdf, call, most, within = 2000) => {
+    const [text, took, grew] = await withFreshModule(pdf, [], (fresh, doc) => {
+      const before = fresh.HEAPU8.length
+      const started = Date.now()
+      const ptr = call(fresh, doc)
+      const spent = Date.now() - started
+      const json = cString(ptr, fresh)
+      fresh._INK_Json_Free(ptr)
+      return [json, spent, fresh.HEAPU8.length - before]
+    })
+    assert.ok(grew <= most * MB, `${label} grew the heap by ${Math.round(grew / MB)} MB`)
+    return check(label, text, took, within, grew)
+  }
+  const link = (js) => `<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /JavaScript /JS ${js} >> >>`
+  // |count| links whose /JS is the object |shared|, object 4.
+  const linksSharing = (shared, count) => buildPdf([...head(`/Annots [${refs(5, count)}]`), shared, ...Array.from({ length: count }, () => link('4 0 R'))])
+
+  // A link's /JS as a string, a stream and a stream through two filters:
+  // the same source, whole.
+  {
+    const source = "app.alert('é')".replace('é', '\xe9')
+    const page = timed(
+      'three ordinary scripts',
+      buildPdf([
+        ...head('/Annots [4 0 R 5 0 R 6 0 R]'),
+        link(`(${source.replace(/[()\\]/g, '\\$&')})`),
+        link('7 0 R'),
+        link('8 0 R'),
+        streamObject('', source),
+        streamObject('/Filter [/ASCIIHexDecode /FlateDecode]', `${deflateSync(Buffer.from(source, 'latin1')).toString('hex')}>`, true),
+      ]),
+      links,
+    )
+    assert.deepEqual(
+      page.links.map((entry) => entry.action),
+      Array.from({ length: 3 }, () => ({ s: 'JavaScript', js: "app.alert('é')" })),
+    )
+    assert.equal('truncated' in page, false, 'a page within the bounds says nothing of them')
+  }
+  // 4,096 bytes of source are written whole, from a string and from a
+  // stream; one more is cut and says so.
+  for (const [count, cut] of [
+    [4096, false],
+    [4097, true],
+  ]) {
+    const page = timed(`scripts of ${count} bytes`, buildPdf([...head('/Annots [4 0 R 5 0 R]'), link(letters(count)), link('6 0 R'), streamObject('', 'a'.repeat(count))]), links)
+    for (const entry of page.links) assert.deepEqual(entry.action, { s: 'JavaScript', js: 'a'.repeat(4096), ...(cut ? { scriptTruncated: true } : {}) }, `${count} bytes`)
+  }
+  {
+    // 2,000 links share one string of 4 MB: each reads its start alone. The
+    // page's scripts write 1 MB between them, the first 256 links' 4,096
+    // bytes, and the rest are empty.
+    const page = timed('2,000 links sharing a 4 MB script', linksSharing(letters(4 * MB), 2000), links)
+    assert.equal(page.links.length, 2000)
+    assert.deepEqual(
+      [0, 255, 256, 1999].map((i) => [page.links[i].action.js.length, page.links[i].action.scriptTruncated]),
+      [
+        [4096, true],
+        [4096, true],
+        [0, true],
+        [0, true],
+      ],
+    )
+    // A string of language escapes gives no text, and is still cut: more
+    // of it was left unread.
+    const empty = timed('2,000 links sharing 4 MB of language escapes', linksSharing(escapes(4 * MB), 2000), links)
+    assert.equal(empty.links.length, 2000)
+    assert.ok(empty.links.every((entry) => entry.action.js === '' && entry.action.scriptTruncated === true))
+    assert.equal('truncated' in empty, false)
+  }
+  {
+    // A stream that inflates to 128 MB is inflated once, to its first
+    // 16 MB.
+    const bomb = streamObject('/Filter /FlateDecode', repeatedDeflate(Buffer.alloc(16 * MB, 'a'), 8), true)
+    const page = await held('20 links sharing a stream of 128 MB', linksSharing(bomb, 20), links, 160)
+    assert.ok(page.links.every((entry) => entry.action.js === 'a'.repeat(4096) && entry.action.scriptTruncated === true))
+    // The same through ASCIIHex first: the hex is decoded, then inflated
+    // to the cap, once for the 2,000 links.
+    const chain = streamObject('/Filter [/ASCIIHexDecode /FlateDecode]', `${deflateSync(Buffer.alloc(16 * MB, 'a')).toString('hex')}>`, true)
+    const chained = timed('2,000 links sharing a stream of two filters', linksSharing(chain, 2000), links)
+    assert.equal(chained.links.length, 2000)
+    assert.deepEqual(
+      [0, 255, 256, 1999].map((i) => [chained.links[i].action.js.length, chained.links[i].action.scriptTruncated]),
+      [
+        [4096, true],
+        [4096, true],
+        [0, true],
+        [0, true],
+      ],
+    )
+  }
+  {
+    // A page's lists end at the annotation the report's 16 MB cannot take,
+    // both at the same one, and the report says "truncated".
+    const repeated = await held(
+      '200,000 uses of one link',
+      buildPdf([...head(`/Annots [${'4 0 R '.repeat(200000)}]`), '<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI (http://example.com/) >> >>']),
+      links,
+      96,
+    )
+    assert.equal(repeated.truncated, true)
+    assert.ok(repeated.annots.length === repeated.links.length && repeated.links.length > 50000 && repeated.links.length < 200000, `${repeated.links.length} links`)
+    assert.equal(repeated.links.at(-1).index, repeated.links.length - 1)
+    const address = await held(
+      '200 links sharing an address of 1 MB',
+      buildPdf([...head(`/Annots [${refs(5, 200)}]`), letters(MB), ...Array.from({ length: 200 }, () => '<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI 4 0 R >> >>')]),
+      links,
+      96,
+    )
+    assert.deepEqual([address.truncated, address.annots.length, address.links.length, address.links[6].action.uriHex.length], [true, 7, 7, 2 * MB])
+    // Reading /QuadPoints is charged a byte a number: 20 uses of 800,000
+    // numbers fit.
+    const quads = await held(
+      '300 annotations sharing 800,000 quad numbers',
+      buildPdf([...head(`/Annots [${'4 0 R '.repeat(300)}]`), `<< /Type /Annot /Subtype /Square /Rect [0 0 9 9] /QuadPoints [${'1 '.repeat(800000)}] >>`]),
+      links,
+      96,
+    )
+    assert.deepEqual([quads.truncated, quads.annots.length, quads.links.length, quads.annots[19].quadsOk], [true, 20, 0, true])
+  }
+
+  // |count| outline items, objects 6 on, each with |entries|; object 5 is
+  // |shared|.
+  const outlinePdf = (count, entries, shared = '(x)') =>
+    buildPdf([
+      ...head('', '/Outlines 4 0 R'),
+      `<< /Type /Outlines /First 6 0 R /Last ${5 + count} 0 R /Count ${count} >>`,
+      shared,
+      ...Array.from({ length: count }, (_, i) => `<< ${entries} /Parent 4 0 R${i + 1 < count ? ` /Next ${7 + i} 0 R` : ''} >>`),
+    ])
+  // A title of 1 MB is written whole; one byte more is cut, and the
+  // outline says "truncated".
+  for (const [count, cut] of [
+    [MB, false],
+    [MB + 1, true],
+  ]) {
+    const { items, truncated } = timed(`a title of ${count} bytes`, outlinePdf(1, '/Title 5 0 R', letters(count)), outline)
+    assert.deepEqual([items.length, items[0].title === 'a'.repeat(MB), truncated], [1, true, cut], `${count} bytes`)
+  }
+  {
+    // 20,000 short items are all there.
+    const many = timed('20,000 outline items', outlinePdf(20000, '/Title (Chapter) /Dest [3 0 R /Fit]'), outline)
+    assert.deepEqual([many.items.length, many.truncated, many.items[19999].title, many.items[19999].dest.page], [20000, false, 'Chapter', 0])
+    // Items that share a long title end where the report's 16 MB do.
+    const shared = await held('300 items sharing a title of 1 MB', outlinePdf(300, '/Title 5 0 R', letters(MB)), outline, 96)
+    assert.deepEqual([shared.items.length, shared.truncated, shared.items[14].title.length], [15, true, MB])
+    // A title of language escapes writes nothing and is charged a quarter
+    // of the 2 MB read of it.
+    const empty = timed('2,000 items sharing a title of 4 MB of language escapes', outlinePdf(2000, '/Title 5 0 R', escapes(4 * MB)), outline)
+    assert.deepEqual([empty.items.length, empty.truncated, empty.items[0].title], [31, true, ''])
+    // A stream is read as a /JS stream is: its first 16 MB, of which 1 MB
+    // is written.
+    const bomb = streamObject('/Filter /FlateDecode', repeatedDeflate(Buffer.alloc(16 * MB, 'a'), 8), true)
+    const stream = await held('a title that is a stream of 128 MB', outlinePdf(1, '/Title 5 0 R', bomb), outline, 160)
+    assert.deepEqual([stream.items.length, stream.truncated, stream.items[0].title === 'a'.repeat(MB)], [1, true, true])
+    const named = await held('300 items sharing a destination name of 1 MB', outlinePdf(300, '/Title (t) /Dest 5 0 R', letters(MB)), outline, 96)
+    assert.deepEqual([named.items.length, named.truncated, named.items[6].dest.nameHex.length], [7, true, 2 * MB])
+    const scripts = timed('2,000 items sharing a 4 MB script', outlinePdf(2000, '/Title (t) /A << /S /JavaScript /JS 5 0 R >>', letters(4 * MB)), outline)
+    assert.equal(scripts.items.length, 2000)
+    assert.ok(scripts.items.every((item) => item.action.js.length === 4096 && item.action.scriptTruncated === true))
+  }
+
+  const widget = '/Type /Annot /Subtype /Widget /Rect [0 0 9 9] /P 3 0 R'
+  // |count| fields, objects 6 on, each what |field| gives for its index;
+  // object 5 is |shared|.
+  const formPdf = (count, field, shared = '(x)', acroForm = '') =>
+    buildPdf([...head(`/Annots [${refs(6, count)}]`, '/AcroForm 4 0 R'), `<< /Fields [${refs(6, count)}] ${acroForm} >>`, shared, ...Array.from({ length: count }, (_, i) => field(i))])
+  // An option of 1 MB is written whole, value and label; one byte more is
+  // cut, and the field says "truncated".
+  for (const [count, cut] of [
+    [MB, false],
+    [MB + 1, true],
+  ]) {
+    const { fields, truncated } = timed(`an option of ${count} bytes`, formPdf(1, () => `<< ${widget} /FT /Ch /T (c) /Opt [5 0 R [(v) 5 0 R]] >>`, letters(count)), form)
+    assert.deepEqual(
+      [fields[0].options[0].exportValue === 'a'.repeat(MB), fields[0].options[0].displayValue === 'a'.repeat(MB), fields[0].options[1].exportValue, fields[0].options[1].displayValue === 'a'.repeat(MB)],
+      [true, true, 'v', true],
+      `${count} bytes`,
+    )
+    assert.deepEqual([fields[0].truncated === true, truncated], [cut, cut], `${count} bytes`)
+  }
+  {
+    // Options, values, tooltips and export values that share a string of
+    // language escapes are each charged for the 2 MB read, so the report
+    // ends after a few fields.
+    const shared = escapes(4 * MB)
+    for (const [label, field] of [
+      ['options', (i) => `<< ${widget} /FT /Ch /T (f${i}) /Opt [5 0 R [5 0 R 5 0 R]] >>`],
+      ['values', (i) => `<< ${widget} /FT /Tx /T (f${i}) /V 5 0 R /DV 5 0 R /TU 5 0 R >>`],
+      ['export values', (i) => `<< ${widget} /FT /Btn /T (f${i}) /Opt [5 0 R] /AS /Off /AP << /N << /0 << >> >> >> >>`],
+    ]) {
+      const report = timed(`1,000 fields sharing ${label} of 4 MB of language escapes`, formPdf(1000, field, shared), form)
+      assert.deepEqual([report.truncated, report.tooLarge, report.fields.length > 0 && report.fields.length < 40], [true, false, true], label)
+    }
+    const radio = timed(
+      '1,000 buttons of one field sharing an export value',
+      buildPdf([
+        ...head(`/Annots [${refs(7, 1000)}]`, '/AcroForm 4 0 R'),
+        '<< /Fields [6 0 R] >>',
+        shared,
+        `<< /FT /Btn /Ff 32768 /T (r) /Opt [${'5 0 R '.repeat(1000)}] /Kids [${refs(7, 1000)}] >>`,
+        ...Array.from({ length: 1000 }, (_, i) => `<< ${widget} /Parent 6 0 R /AS /Off /AP << /N << /${i} << >> >> >> >>`),
+      ]),
+      form,
+    )
+    assert.deepEqual([radio.truncated, radio.fields.length], [true, 1])
+  }
+  {
+    // A form whose names cost more to read than the allowance is not
+    // loaded: fields that share a long /T, and fields under a long chain of
+    // /Parent.
+    const shared = timed('1,000 fields sharing a name of 4 MB', formPdf(1000, () => `<< ${widget} /FT /Tx /T 5 0 R >>`, letters(4 * MB)), form)
+    assert.deepEqual([shared.tooLarge, shared.truncated, shared.fields, shared.fieldsRoot], [true, false, [], []])
+    const levels = 20000
+    const chain = timed(
+      '20,000 fields under 20,000 parents',
+      buildPdf([
+        ...head(`/Annots [${refs(6, levels)}]`, '/AcroForm 4 0 R'),
+        `<< /Fields [${refs(6, levels)}] >>`,
+        '(x)',
+        ...Array.from({ length: levels }, (_, i) => `<< ${widget} /FT /Tx /T (f${i}) /Parent ${6 + levels} 0 R >>`),
+        ...Array.from({ length: levels }, (_, i) => `<< /T (p)${i + 1 < levels ? ` /Parent ${7 + levels + i} 0 R` : ''} >>`),
+      ]),
+      form,
+    )
+    assert.deepEqual([chain.tooLarge, chain.fields], [true, []])
+    // A /T is copied once for each level above it and its own, and a level
+    // costs 16: a name of 65,520 bytes under 1,023 parents without one
+    // costs 64 MB exactly, and one byte more is too much.
+    for (const [count, tooLarge] of [
+      [65520, false],
+      [65521, true],
+    ]) {
+      const report = timed(
+        `a name of ${count} bytes under 1,023 parents`,
+        buildPdf([
+          ...head('/Annots [6 0 R]', '/AcroForm 4 0 R'),
+          '<< /Fields [6 0 R] >>',
+          '(x)',
+          `<< ${widget} /FT /Tx /T ${letters(count)} /Parent 7 0 R >>`,
+          ...Array.from({ length: 1023 }, (_, i) => `<< ${i < 1022 ? `/Parent ${8 + i} 0 R` : ''} >>`),
+        ]),
+        form,
+      )
+      assert.deepEqual([report.tooLarge, report.fields.length, report.fields[0]?.name === 'a'.repeat(65520)], [tooLarge, tooLarge ? 0 : 1, !tooLarge], `${count} bytes`)
+    }
+    // A form too large gives its signatures up to the first whose name is
+    // not read, which is cut and ends the list.
+    const signed = timed(
+      '60 signatures, half sharing a name of 4 MB',
+      compressedPdf([
+        ...head(`/Annots [${refs(6, 60)}]`, '/AcroForm 4 0 R'),
+        `<< /Fields [${refs(6, 60)}] >>`,
+        letters(4 * MB),
+        ...Array.from({ length: 60 }, (_, i) => `<< ${widget} /FT /Sig /T ${i === 0 || i % 2 ? `(s${i})` : '5 0 R'} /V << /Type /Sig /Filter /Adobe.PPKLite >> >>`),
+      ]),
+      form,
+    )
+    assert.deepEqual([signed.tooLarge, signed.truncated], [true, true])
+    assert.deepEqual(
+      signed.signatures.map((entry) => [entry.field, entry.truncated === true]),
+      [
+        ['s0', false],
+        ['s1', false],
+        ['', true],
+      ],
+    )
+    // /CO entries are found by name while their names can be read: one of
+    // 4 MB cannot, and it and the rest are -1 with the report "truncated".
+    const order = timed(
+      '5,000 /CO entries naming one dictionary',
+      buildPdf([...head('/Annots [7 0 R]', '/AcroForm 4 0 R'), `<< /Fields [7 0 R] /CO [7 0 R ${'6 0 R '.repeat(5000)}] >>`, escapes(4 * MB), '<< /FT /Tx /T 5 0 R >>', `<< ${widget} /FT /Tx /T (f) >>`]),
+      form,
+    )
+    assert.deepEqual([order.tooLarge, order.truncated, order.calculationOrder.length, order.calculationOrder[0]], [false, true, 5001, 0])
+    assert.ok(order.calculationOrder.slice(1).every((index) => index === -1))
+  }
+  // Objects inside a Flate object stream can be far longer than the file,
+  // so what a report writes or reads of one is charged before the work.
+  {
+    // One string that is a link's /Dest, its /URI and its /AA's /URI.
+    const naming = (bytes) =>
+      compressedPdf([...head('/Annots [5 0 R]'), letters(bytes), '<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest 4 0 R /A << /S /URI /URI 4 0 R >> /AA << /D << /S /URI /URI 4 0 R >> >> >>'])
+    const whole = timed('a link naming a string of 1 MB three times', naming(MB), links)
+    assert.deepEqual(
+      [whole.truncated, whole.links.length, whole.links[0].dest.nameHex.length, whole.links[0].action.uriHex.length, whole.links[0].aa.uriHex.length],
+      [undefined, 1, 2 * MB, 2 * MB, 2 * MB],
+    )
+    const long = naming(16 * MB)
+    assert.ok(long.length < 64 * 1024, `${long.length} bytes for a string of 16 MB`)
+    // The hex is charged before it is written, so none of it is.
+    const left = await held('a link naming a string of 16 MB three times', long, links, 64)
+    assert.deepEqual([left.truncated, left.annots, left.links], [true, [], []])
+    const item = (bytes) =>
+      compressedPdf([
+        ...head('', '/Outlines 4 0 R'),
+        '<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>',
+        letters(bytes),
+        '<< /Title (t) /Parent 4 0 R /Dest 5 0 R /A << /S /GoToR /F 5 0 R /D 5 0 R >> >>',
+      ])
+    const listed = timed('an outline item naming a string of 1 MB three times', item(MB), outline)
+    assert.deepEqual(
+      [listed.truncated, listed.items.length, listed.items[0].dest.nameHex.length, listed.items[0].action.fileHex.length, listed.items[0].action.dest.nameHex.length],
+      [false, 1, 2 * MB, 2 * MB, 2 * MB],
+    )
+    const dropped = await held('an outline item naming a string of 16 MB three times', item(16 * MB), outline, 64)
+    assert.deepEqual([dropped.truncated, dropped.items], [true, []])
+    // /QuadPoints are charged 16 a number before any is written, and one
+    // for the reading: 800,000 fit the report, 1,000,000 do not.
+    const quads = (count) => compressedPdf([...head('/Annots [4 0 R]'), `<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /QuadPoints [${'1 '.repeat(count)}] >>`])
+    const fits = await held('a link of 800,000 quad numbers', quads(800000), links, 128)
+    assert.deepEqual([fits.truncated, fits.links.length, fits.links[0].quads.length], [undefined, 1, 800000])
+    const over = await held('a link of 1,000,000 quad numbers', quads(1000000), links, 128)
+    assert.deepEqual([over.truncated, over.annots, over.links], [true, [], []])
+  }
+  {
+// A destination's page comes from a table of the page tree made once a
+    // document, not from PDFium's lookup, which reads its page list (as
+    // long as the root /Count says) and then the whole tree, with no
+    // visited set, for each object that is no page.
+    const claimed = (page, catalog, rest) =>
+      compressedPdf([`<< /Type /Catalog /Pages 2 0 R ${catalog} >>`, '<< /Type /Pages /Kids [3 0 R] /Count 1000000 >>', `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] ${page} >>`, ...rest])
+    const repeated = timed('30,000 uses of a link to an object that is no page', claimed(`/Annots [${'4 0 R '.repeat(30000)}]`, '', ['<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [1 0 R /Fit] >>']), links)
+    assert.deepEqual([repeated.truncated, repeated.links.length], [undefined, 30000])
+    assert.ok(repeated.links.every((entry) => entry.dest.page === -1 && entry.dest.pageKind === 'ref'))
+    const distinct = timed(
+      '30,000 links, each to another object that is no page',
+      claimed(
+        `/Annots [${refs(4, 30000)}]`,
+        '',
+        Array.from({ length: 30000 }, (_, i) => `<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [${4 + i} 0 R /Fit] >>`),
+      ),
+      links,
+    )
+    assert.deepEqual([distinct.truncated, distinct.links.length], [undefined, 30000])
+    assert.ok(distinct.links.every((entry) => entry.dest.page === -1))
+    // The form report's GoTo actions.
+    const buttons = timed(
+      '300 buttons, each going to another object that is no page',
+      claimed(`/Annots [${refs(5, 300)}]`, '/AcroForm 4 0 R', [
+        `<< /Fields [${refs(5, 300)}] >>`,
+        ...Array.from({ length: 300 }, (_, i) => `<< ${widget} /FT /Btn /Ff 65536 /T (b${String(i).padStart(3, '0')}) /A << /S /GoTo /D [${5 + i} 0 R /Fit] >> >>`),
+      ]),
+      form,
+    )
+    assert.deepEqual([buttons.truncated, buttons.fields.length], [false, 300])
+    assert.ok(buttons.fields.every((field) => field.widgets[0].truncated === undefined && field.widgets[0].action.destination.page === -1))
+    // The real page is found, however long the list claims to be.
+    const real = timed('a link to the page of a tree that claims 1,000,000', claimed('/Annots [4 0 R]', '', ['<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [3 0 R /Fit] >>']), links)
+    assert.deepEqual([real.truncated, real.links[0].dest.page], [undefined, 0])
+
+    // An outline of |count| items from object |first| under object |parent|,
+    // each going to the object target(i) names.
+    const going = (parent, first, count, target) => [
+      `<< /Type /Outlines /First ${first} 0 R /Last ${first + count - 1} 0 R >>`,
+      ...Array.from({ length: count }, (_, i) => `<< /Title (t) /Parent ${parent} 0 R /Dest [${target(i)} 0 R /Fit]${i + 1 < count ? ` /Next ${first + i + 1} 0 R` : ''} >>`),
+    ]
+    const page = '<< /Type /Page /MediaBox [0 0 200 200] >>'
+    // A root that lists one page 1,000,000 times and counts it once: 2,000
+    // items that each name themselves cost one walk of the list.
+    const wide = compressedPdf(['<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>', `<< /Type /Pages /Count 1 /Kids [${'3 0 R '.repeat(1000000)}] >>`, page, ...going(4, 5, 2000, (i) => 5 + i)])
+    assert.ok(wide.length < 64 * 1024, `${wide.length} bytes`)
+    const listed = await held('2,000 items to objects that are no page, under a root of 1,000,000 kids', wide, outline, 64)
+    assert.deepEqual([listed.truncated, listed.items.length], [false, 2000])
+    assert.ok(listed.items.every((item) => item.dest.page === -1))
+    // A tree 23 deep whose every node lists the next twice has 4,194,304
+    // paths to its one page. The walk stops at its allowance: what it had not
+    // found is -1 and the report says "truncated".
+    const twice = (items) =>
+      buildPdf([
+        '<< /Type /Catalog /Pages 2 0 R /Outlines 25 0 R /Dests << /here [25 0 R /Fit] /page [24 0 R /Fit] >> >>',
+        ...Array.from({ length: 22 }, (_, i) => `<< /Type /Pages /Count 1000 /Kids [${3 + i} 0 R ${3 + i} 0 R] >>`),
+        page,
+        ...items,
+      ])
+    assert.ok(twice(going(25, 26, 20, (i) => 26 + i)).length < 8 * 1024)
+    const doubled = await held('20 items to objects that are no page, under a tree that doubles 22 times', twice(going(25, 26, 20, (i) => 26 + i)), outline, 96)
+    assert.deepEqual([doubled.truncated, doubled.items.length], [true, 20])
+    assert.ok(doubled.items.every((item) => item.dest.page === -1))
+    // The page itself is found, first, at 0, and a named destination's one
+    // lookup is bounded the same way.
+    const found = await held('an item to the page of a tree that doubles 22 times', twice(going(25, 26, 1, () => 24)), outline, 96)
+    assert.deepEqual([found.truncated, found.items[0].dest.page], [false, 0])
+    await withFreshModule(twice(going(25, 26, 1, () => 24)), [], (fresh, doc) => {
+      const started = Date.now()
+      const read = (name) => {
+        const bytes = Buffer.from(name, 'latin1')
+        const ptr = fresh._malloc(bytes.length)
+        fresh.HEAPU8.set(bytes, ptr)
+        const json = fresh._INK_Dest_Named(doc, ptr, bytes.length)
+        fresh._free(ptr)
+        const text = cString(json, fresh)
+        fresh._INK_Json_Free(json)
+        return JSON.parse(text)
+      }
+      assert.deepEqual([read('here').page, read('page').page], [-1, 0])
+      const took = Date.now() - started
+      if (process.env.SMOKE_TIMINGS) console.log(`two named destinations under a tree that doubles 22 times: ${took} ms`)
+      assert.ok(took < 2000, `two named destinations took ${took} ms`)
+    })
+    // An honest tree of 16,384 pages under 128 nodes, with 16,384 items to
+    // objects that are no page and one to each node's last page.
+    const firstPage = 3 + 128
+    const firstItem = firstPage + 16384 + 1
+    const balanced = compressedPdf([
+      `<< /Type /Catalog /Pages 2 0 R /Outlines ${firstItem - 1} 0 R >>`,
+      `<< /Type /Pages /Count 16384 /Kids [${refs(3, 128)}] >>`,
+      ...Array.from({ length: 128 }, (_, node) => `<< /Type /Pages /Parent 2 0 R /Count 128 /Kids [${refs(firstPage + node * 128, 128)}] >>`),
+      ...Array.from({ length: 16384 }, (_, i) => `<< /Type /Page /Parent ${3 + Math.floor(i / 128)} 0 R /MediaBox [0 0 200 200] >>`),
+      ...going(firstItem - 1, firstItem, 16384 + 128, (i) => (i < 16384 ? firstItem + i : firstPage + (i - 16384) * 128 + 127)),
+    ])
+    const honest = await held('16,512 items under an honest tree of 16,384 pages', balanced, outline, 96)
+    assert.deepEqual([honest.truncated, honest.items.length], [false, 16512])
+    assert.ok(honest.items.slice(0, 16384).every((item) => item.dest.page === -1))
+    assert.deepEqual(
+      honest.items.slice(16384).map((item) => item.dest.page),
+      Array.from({ length: 128 }, (_, node) => node * 128 + 127),
+    )
+    // A viewer reads links page by page: 200 pages of 300 links, each to
+    // another object that is no page, under a root that claims 1,000,000.
+    const firstLink = 3 + 200
+    const paged = compressedPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      `<< /Type /Pages /Count 1000000 /Kids [${refs(3, 200)}] >>`,
+      ...Array.from({ length: 200 }, (_, i) => `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [${refs(firstLink + i * 300, 300)}] >>`),
+      ...Array.from({ length: 60000 }, (_, i) => `<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [${firstLink + i} 0 R /Fit] >>`),
+    ])
+    withPdf(paged, (doc) => {
+      const started = Date.now()
+      for (let i = 0; i < 200; i++) {
+        const report = takeJson(m._INK_Links_Page(doc, i))
+        assert.deepEqual([report.truncated, report.links.length], [undefined, 300], `page ${i}`)
+        assert.ok(report.links.every((entry) => entry.dest.page === -1))
+      }
+      const took = Date.now() - started
+      if (process.env.SMOKE_TIMINGS) console.log(`the links of 200 pages under a root that claims 1,000,000: ${took} ms`)
+      assert.ok(took < 3000, `the links of 200 pages took ${took} ms`)
+    })
+
+    // The table gives each object the first index at which FPDF_LoadPage
+    // serves it. |nodes| are the page tree's objects from 2, and |want| the
+    // page each object from 2 is found at. The pages are loaded too, in
+    // order, each /MediaBox as wide as the page's object number.
+    const indexed = (label, nodes, want) => {
+      const first = 2 + nodes.length
+      const pdf = buildPdf([`<< /Type /Catalog /Pages 2 0 R /Outlines ${first} 0 R >>`, ...nodes, ...going(first, first + 1, nodes.length, (i) => 2 + i)])
+      const report = timed(label, pdf, outline)
+      assert.deepEqual([report.truncated, report.items.map((item) => item.dest.page)], [false, want], label)
+      withPdf(pdf, (doc) => {
+        const served = want.map(() => -1)
+        for (let i = 0; i < m._FPDF_GetPageCount(doc); i++) {
+          const loaded = m._FPDF_LoadPage(doc, i)
+          if (!loaded) continue
+          const number = Math.round(m._FPDF_GetPageWidthF(loaded))
+          m._FPDF_ClosePage(loaded)
+          if (served[number - 2] === -1) served[number - 2] = i
+        }
+        assert.deepEqual(served, want, `${label}, as the pages are served`)
+      })
+    }
+    const sized = (number) => `<< /Type /Page /MediaBox [0 0 ${number} 9] >>`
+    // Two levels: a node is no page.
+    indexed(
+      'the pages of a tree of two levels',
+      ['<< /Type /Pages /Count 4 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 2 /Kids [4 0 R 5 0 R] >>', sized(4), sized(5), '<< /Type /Pages /Count 2 /Kids [7 0 R 8 0 R] >>', sized(7), sized(8)],
+      [-1, -1, 0, 1, -1, 2, 3],
+    )
+    // A node among pages is no page, though its /Count is the length of
+    // its parent's /Kids.
+    indexed('a node among pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 6 0 R] >>', sized(3), '<< /Type /Pages /Count 1 /Kids [5 0 R] >>', sized(5), sized(6)], [-1, 0, -1, 1, 2])
+    // A page listed twice is found at its first place.
+    indexed('a page listed twice', ['<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 3 0 R] >>', sized(3), sized(4)], [-1, 0, 1])
+    // And a node listed twice serves its pages twice.
+    indexed('a node listed twice', ['<< /Type /Pages /Count 3 /Kids [3 0 R 3 0 R 5 0 R] >>', '<< /Type /Pages /Count 1 /Kids [4 0 R] >>', sized(4), sized(5)], [-1, -1, 0, 2])
+    // A root /Count above the tree's pages: the pages keep their places.
+    indexed('a count above the pages', ['<< /Type /Pages /Count 5 /Kids [3 0 R 4 0 R 5 0 R] >>', sized(3), sized(4), sized(5)], [-1, 0, 1, 2])
+    // A root /Count below them: a place that is no page of the document is
+    // -1.
+    indexed('a count below the pages', ['<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R 5 0 R] >>', sized(3), sized(4), sized(5)], [-1, 0, 1, -1])
+    // A /Count inside the tree is not read: one of 0, one too large and one
+    // below zero leave the pages where they are served.
+    indexed('a node that counts no pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 0 /Kids [4 0 R 5 0 R] >>', sized(4), sized(5), sized(6)], [-1, -1, 0, 1, 2])
+    indexed('a node that counts too many pages', ['<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count 9 /Kids [4 0 R 5 0 R] >>', sized(4), sized(5), sized(6)], [-1, -1, 0, 1, 2])
+    indexed('a node that counts below zero', ['<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R] >>', '<< /Type /Pages /Count -1 /Kids [4 0 R 5 0 R] >>', sized(4), sized(5), sized(6)], [-1, -1, 0, 1, 2])
+    // An entry of /Kids that is no dictionary takes an index, and a page
+    // with no /Type is a page.
+    indexed('an entry that is no dictionary', ['<< /Type /Pages /Count 3 /Kids [3 0 R null 4 0 R] >>', sized(3), '<< /MediaBox [0 0 4 9] >>'], [-1, 0, 2])
+    // A node listed in its own /Kids is passed over there.
+    indexed('a node among its own kids', ['<< /Type /Pages /Count 2 /Kids [3 0 R 2 0 R 4 0 R] >>', sized(3), sized(4)], [-1, 0, 1])
+    // A destination whose page is a direct dictionary names no object.
+    const direct = timed('a destination to a direct dictionary', buildPdf([...head('/Annots [4 0 R]'), '<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [<< /Type /Page >> /Fit] >>']), links)
+    assert.deepEqual([direct.truncated, direct.links[0].dest.page], [undefined, -1])
+  }
+  {
+    // PDFium adds a field once, however many walks of its form reach it.
+    // /Fields lists 32 chains, 32 deep down to 1, that all end in one /Kids
+    // array of 1,500 fields under a /Parent chain of 1,500 dictionaries
+    // with no /T, so each name is read through 1,501 levels.
+    const bodies = [...head('', '/AcroForm 4 0 R'), '', '']
+    const add = (body) => bodies.push(body)
+    const parents = Array.from({ length: 1500 }, () => add(''))
+    parents.forEach((number, i) => {
+      bodies[number - 1] = `<< ${i + 1 < 1500 ? `/Parent ${parents[i + 1]} 0 R` : ''} >>`
+    })
+    const fields = Array.from({ length: 1500 }, (_, i) => add(`<< ${widget} /FT /Tx /T (f${i}) /Parent ${parents[0]} 0 R >>`))
+    bodies[4] = `[${fields.map((number) => `${number} 0 R`).join(' ')}]`
+    const tops = []
+    for (let depth = 32; depth >= 1; depth--) {
+      let kids = '/Kids 5 0 R'
+      let top = 0
+      for (let level = 0; level < depth; level++) {
+        top = add(`<< ${kids} >>`)
+        kids = `/Kids [${top} 0 R]`
+      }
+      tops.push(top)
+    }
+    bodies[3] = `<< /Fields [${tops.map((number) => `${number} 0 R`).join(' ')}] >>`
+    const chains = compressedPdf(bodies)
+    assert.ok(chains.length < 64 * 1024, `${chains.length} bytes`)
+    const reached = await held('1,500 fields under 1,500 parents, reached by 32 walks', chains, form, 64, 3000)
+    assert.deepEqual([reached.tooLarge, reached.fields.length, reached.fields[0].name, reached.fields[1499].name], [false, 1500, 'f0', 'f1499'])
+    // A field two paths reach is added once, at its first place, with its
+    // widgets once.
+    const shared = timed(
+      'a field that two paths reach',
+      buildPdf([
+        ...head('/Annots [9 0 R 10 0 R]', '/AcroForm 4 0 R'),
+        '<< /Fields [5 0 R 6 0 R 7 0 R] >>',
+        '<< /T (a) /Kids [6 0 R] >>',
+        '<< /T (b) /Kids [8 0 R] >>',
+        `<< ${widget} /FT /Tx /T (c) >>`,
+        '<< /FT /Tx /T (d) /Kids [9 0 R 10 0 R] >>',
+        `<< ${widget} /Parent 8 0 R >>`,
+        `<< ${widget} /Parent 8 0 R >>`,
+      ]),
+      form,
+    )
+    assert.deepEqual(
+      shared.fields.map((field) => [field.name, field.widgets.length]),
+      [
+        ['d', 2],
+        ['c', 1],
+      ],
+    )
+  }
+  {
+    // PDFium finds a field's place in its tree of names by the name, not by
+    // comparing it with every field before it: 16,000 names of 1 KB that
+    // differ only at the end, and 49,000 fields that are widgets of a page.
+    const prefixed = compressedPdf([
+      ...head('', '/AcroForm 4 0 R'),
+      `<< /Fields [${refs(5, 16000)}] >>`,
+      ...Array.from({ length: 16000 }, (_, i) => `<< /FT /Tx /T (${'a'.repeat(1016)}${String(i).padStart(8, '0')}) >>`),
+    ])
+    assert.ok(prefixed.length < 512 * 1024, `${prefixed.length} bytes`)
+    const alike = await held('16,000 fields whose names of 1 KB differ at the end', prefixed, form, 192, 2500)
+    assert.deepEqual([alike.tooLarge, alike.fields[0].name.length, alike.fields[0].name.slice(-8), alike.fields[1].name.slice(-8)], [false, 1024, '00000000', '00000001'])
+    const crowd = await held(
+      '49,000 fields that are widgets of a page',
+      compressedPdf([...head(`/Annots [${refs(5, 49000)}]`, '/AcroForm 4 0 R'), `<< /Fields [${refs(5, 49000)}] >>`, ...Array.from({ length: 49000 }, (_, i) => `<< ${widget} /FT /Tx /T (field number ${i}) >>`)]),
+      form,
+      192,
+      2500,
+    )
+    assert.deepEqual([crowd.tooLarge, crowd.fields[0].name, crowd.fields[1].name], [false, 'field number 0', 'field number 1'])
+  }
+  {
+    // /CO finds each entry's field by its name in a table of the names
+    // written, so 50,000 entries cost little beside loading the form's
+    // 20,000 fields: under 1.4 times the same form with two.
+    const ordered = (count, entries) =>
+      compressedPdf([...head('', '/AcroForm 4 0 R'), `<< /Fields [${refs(5, count)}] /CO [${entries}] >>`, ...Array.from({ length: count }, (_, i) => `<< ${widget} /FT /Tx /T (f${i}) >>`)])
+    const spent = async (entries) => {
+      const [text, took] = await withFreshModule(ordered(20000, entries), [], (fresh, doc) => {
+        const started = Date.now()
+        const ptr = fresh._INK_Form(doc)
+        const ended = Date.now()
+        const json = cString(ptr, fresh)
+        fresh._INK_Json_Free(ptr)
+        return [json, ended - started]
+      })
+      return [cutEntryLast(JSON.parse(text)), took]
+    }
+    // The entries name the last field, and one the report wrote.
+    // The quickest of three runs of each.
+    const quickest = async (entries) => {
+      const runs = [await spent(entries), await spent(entries), await spent(entries)]
+      return [runs[0][0], Math.min(...runs.map(([, ms]) => ms))]
+    }
+    const [one, base] = await quickest('20004 0 R 3004 0 R')
+    const [most, took] = await quickest('20004 0 R 3004 0 R '.repeat(25000))
+    if (process.env.SMOKE_TIMINGS) console.log(`20,000 fields with two /CO entries: ${base} ms, with 50,000: ${took} ms`)
+    assert.ok(took < base * 1.4, `50,000 /CO entries took ${took} ms, two ${base} ms`)
+    const last = one.fields.findIndex((field) => field.name === 'f19999')
+    assert.deepEqual([one.calculationOrder, most.calculationOrder.length], [[last, 2999], 50000])
+    assert.ok(most.calculationOrder.every((entry, i) => entry === (i % 2 ? 2999 : last)))
+    const some = timed('/CO entries naming three of 300 fields', ordered(300, '304 0 R 5 0 R 154 0 R 1 0 R'), form)
+    assert.deepEqual(some.calculationOrder, [299, 0, 149, -1])
+  }
+  {
+    // What the page sweep adds to a form: /Fields is empty and one page
+    // widget's /Parent holds the fields. PDFium loads every field under the
+    // top of the widget's /Parent chain, so each counts and its name costs.
+    const swept = (count, field, shared = '(x)') =>
+      compressedPdf([...head('/Annots [7 0 R]', '/AcroForm 4 0 R'), '<< /Fields [] >>', shared, `<< /Kids [${refs(7, count)}] >>`, ...Array.from({ length: count }, (_, i) => field(i))])
+    const few = timed(
+      'three fields under the parent of a page widget',
+      swept(3, (i) => `<< ${widget} /FT /Tx /T (f${i}) /Parent 6 0 R >>`),
+      form,
+    )
+    assert.deepEqual([few.tooLarge, few.truncated, few.fields.map((field) => field.name).sort(), few.fields.every((field) => field.origin === 'recovered')], [false, false, ['f0', 'f1', 'f2'], true])
+    const sharing = timed(
+      '1,000 fields under the parent of a page widget, sharing a name of 4 MB',
+      swept(1000, () => `<< ${widget} /FT /Tx /T 5 0 R /Parent 6 0 R >>`, letters(4 * MB)),
+      form,
+    )
+    assert.deepEqual([sharing.tooLarge, sharing.fields], [true, []])
+    const many = timed(
+      '60,000 fields under the parent of a page widget',
+      swept(60000, (i) => `<< ${widget} /FT /Tx /T (f${i}) /Parent 6 0 R >>`),
+      form,
+    )
+    assert.deepEqual([many.tooLarge, many.fields], [true, []])
+  }
+  {
+    // One full name may hold 64 KB of /T: a form with a longer one is not
+    // loaded.
+    const named = (count, bytes, entries = '/FT /Tx') =>
+      compressedPdf([...head(`/Annots [${refs(6, count)}]`, '/AcroForm 4 0 R'), `<< /Fields [${refs(6, count)}] >>`, letters(bytes), ...Array.from({ length: count }, () => `<< ${widget} ${entries} /T 5 0 R >>`)])
+    for (const [bytes, tooLarge] of [
+      [65536, false],
+      [65537, true],
+    ]) {
+      const report = timed(`a name of ${bytes} bytes`, named(1, bytes), form)
+      assert.deepEqual([report.tooLarge, report.fields.length, report.fields[0]?.name.length], [tooLarge, tooLarge ? 0 : 1, tooLarge ? undefined : 65536], `${bytes} bytes`)
+    }
+    // All the names may hold 16 MB: 256 of 64 KB do, 257 do not.
+    for (const [count, tooLarge] of [
+      [256, false],
+      [257, true],
+    ]) {
+      const report = timed(`${count} names of 64 KB`, named(count, 65536), form)
+      assert.deepEqual([report.tooLarge, report.fields.length], [tooLarge, tooLarge ? 0 : 1], `${count} names`)
+    }
+    const huge = await held('a name of 16 MB', named(1, 16 * MB), form, 64)
+    assert.deepEqual([huge.tooLarge, huge.fields], [true, []])
+    // /CO finds a field by the name of each entry's dictionary, read within
+    // the same bounds: 5,000 entries naming 16 MB find nothing.
+    const order = await held(
+      '5,000 /CO entries naming a dictionary of 16 MB',
+      compressedPdf([...head('/Annots [7 0 R]', '/AcroForm 4 0 R'), `<< /Fields [7 0 R] /CO [7 0 R ${'6 0 R '.repeat(5000)}] >>`, letters(16 * MB), '<< /FT /Tx /T 5 0 R >>', `<< ${widget} /FT /Tx /T (f) >>`]),
+      form,
+      64,
+    )
+    assert.deepEqual([order.tooLarge, order.truncated, order.calculationOrder.length, order.calculationOrder[0], order.calculationOrder[5000]], [false, true, 5001, 0, -1])
+    // A signature whose name is not read is cut, and the list ends there:
+    // the first of three here, in a form refused for its name.
+    const first = timed('three signatures, the first named with 64 KB + 1', compressedPdf([
+      ...head(`/Annots [${refs(6, 3)}]`, '/AcroForm 4 0 R'),
+      `<< /Fields [${refs(6, 3)}] >>`,
+      letters(65537),
+      ...Array.from({ length: 3 }, (_, i) => `<< ${widget} /FT /Sig /T ${i === 0 ? '5 0 R' : `(s${i})`} /V << /Type /Sig >> >>`),
+    ]), form)
+    assert.deepEqual([first.tooLarge, first.truncated, first.signatures], [true, true, [{ field: '', signature: { references: [] }, truncated: true }]])
+    // And in a form that loads: the first of three is cut by a lock's field
+    // name of 1 MB + 1, and ends the list.
+    const locked = timed(
+      'three signatures, the first with a lock naming 1 MB + 1',
+      compressedPdf([
+        ...head(`/Annots [${refs(6, 3)}]`, '/AcroForm 4 0 R'),
+        `<< /Fields [${refs(6, 3)}] >>`,
+        '(x)',
+        ...Array.from({ length: 3 }, (_, i) => `<< ${widget} /FT /Sig /T (s${i}) /V << /Type /Sig >>${i === 0 ? ` /Lock << /Action /Include /Fields [${letters(MB + 1)}] >>` : ''} >>`),
+      ]),
+      form,
+    )
+    assert.deepEqual([locked.tooLarge, locked.truncated, locked.signatures.length, locked.signatures[0].field, locked.signatures[0].truncated], [false, true, 1, 's0', true])
+    assert.equal(locked.fields.length, 3)
+  }
+  {
+    // A script stored through ASCII and Flate filters is inflated here with
+    // a cap, however long it is; one with a predictor is PDFium's to decode,
+    // when the most its filters could give fits the allowance.
+    const ascii85 = (data) => {
+      let text = ''
+      for (let i = 0; i < data.length; i += 4) {
+        const group = Buffer.alloc(4)
+        data.copy(group, 0, i, Math.min(i + 4, data.length))
+        let value = group.readUInt32BE(0)
+        const digits = []
+        for (let k = 0; k < 5; k++) {
+          digits.unshift(String.fromCharCode(33 + (value % 85)))
+          value = Math.floor(value / 85)
+        }
+        text += digits.join('').slice(0, Math.min(4, data.length - i) + 1)
+      }
+      return Buffer.from(`${text}~>`)
+    }
+    // Rows of 16 bytes, each after a PNG "None" filter byte.
+    const rows = (data) => Buffer.concat(Array.from({ length: Math.ceil(data.length / 16) }, (_, i) => Buffer.concat([Buffer.from([0]), data.subarray(i * 16, i * 16 + 16)])))
+    const script = (bytes) => {
+      let source = ''
+      for (let i = 0; source.length < bytes; i++) source += `var v${i} = field(${i}).value * ${i}; `
+      return Buffer.from(source.slice(0, bytes))
+    }
+    const stored = {
+      'ASCII85 and Flate': (source) => streamObject('/Filter [/ASCII85Decode /FlateDecode]', ascii85(deflateSync(source)), true),
+      'ASCIIHex and Flate': (source) => streamObject('/Filter [/ASCIIHexDecode /FlateDecode]', `${deflateSync(source).toString('hex')}>`, true),
+      'Flate with a predictor': (source) => streamObject('/Filter /FlateDecode /DecodeParms << /Predictor 10 /Columns 16 >>', deflateSync(rows(source)), true),
+    }
+    for (const [label, store] of Object.entries(stored)) {
+      // 2 MB through a predictor could inflate past the allowance.
+      for (const kilobytes of label === 'Flate with a predictor' ? [20, 192] : [20, 200, 2000]) {
+        const source = script(kilobytes * 1024)
+        const pdf = buildPdf([
+          ...head('/Annots [4 0 R 6 0 R]', '/AcroForm << /Fields [6 0 R] >>'),
+          link('5 0 R'),
+          store(source),
+          `<< ${widget} /FT /Tx /T (f) /AA << /K << /S /JavaScript /JS 5 0 R >> >> >>`,
+        ])
+        const page = timed(`a link's script of ${kilobytes} KB through ${label}`, pdf, links)
+        assert.deepEqual(page.links[0].action, { s: 'JavaScript', js: source.toString().slice(0, 4096), scriptTruncated: true }, `${kilobytes} KB through ${label}`)
+        const fields = timed(`a field's script of ${kilobytes} KB through ${label}`, pdf, form)
+        assert.ok(fields.fields[0].widgets[0].scripts.K[0] === source.toString(), `${kilobytes} KB through ${label}`)
+        assert.equal(fields.truncated, false)
+      }
+    }
+  }
+}
+
+// A redaction that removes a widget takes it out of its field, and each
+// field it leaves empty out of its parent: up /Parent, which a file can
+// make a loop (the changes outside inkbar/ in the README).
+{
+  const widget = (parent) => `<< /Type /Annot /Subtype /Widget /Rect [0 0 10 10] ${parent} >>`
+  const formOf = (fields, objects) =>
+    buildPdf([
+      `<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [${fields}] >> >>`,
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>',
+      ...objects,
+    ])
+  for (const [label, pdf] of [
+    // The widget's /Parent chain comes back to the widget.
+    ['a widget whose parents loop', formOf('6 0 R', [widget('/Parent 5 0 R'), '<< /T (a.b) /Parent 6 0 R >>', '<< /T (a) /FT /Btn /Parent 4 0 R >>'])],
+    ['a widget that is its own parent', formOf('4 0 R', [widget('/FT /Tx /T (self) /Parent 4 0 R')])],
+    ['two parents that loop above a widget', formOf('5 0 R', [widget('/Parent 5 0 R'), '<< /T (a) /FT /Tx /Parent 6 0 R >>', '<< /T (b) /Parent 5 0 R >>'])],
+    // A chain that ends: the widget's field and its parent are left empty.
+    ['a widget under two parents', formOf('6 0 R', [widget('/Parent 5 0 R'), '<< /T (b) /FT /Tx /Parent 6 0 R /Kids [4 0 R] >>', '<< /T (a) /Kids [5 0 R] >>'])],
+  ]) {
+    const started = Date.now()
+    const { result, bytes } = tryApplyMarks(pdf, [[0, 0, 10, 10]])
+    const took = Date.now() - started
+    if (process.env.SMOKE_TIMINGS) console.log(`${label}, redacted: ${took} ms`)
+    assert.ok(took < 2000, `${label} took ${took} ms`)
+    assert.ok(result >= 0, `${label}: the redaction gave ${result}`)
+    withDoc(bytes, (doc) => {
+      const { annots } = takeJson(m._INK_Annots_Page(doc, 0))
+      assert.ok(annots.every((annot) => annot.subtype !== 'Widget'), `${label}: the widget is still on the page`)
+      const form = takeJson(m._INK_Form(doc))
+      assert.deepEqual([form.fields, form.fieldsRoot], [[], []], `${label}: the form still lists a field`)
+    })
+  }
 }
 
 m._INK_Destroy()
