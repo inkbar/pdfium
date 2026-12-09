@@ -3716,6 +3716,34 @@ const spell = (codes) => String.fromCodePoint(...codes)
   turned.forEach((text, i) => assert.deepEqual(text, upright, `the text of a page turned ${(i + 1) * 90} degrees`))
 }
 
+{
+  // A Type 3 glyph whose procedure is one image mask, which PDFium draws from
+  // a cached bitmap, takes the fill opacity once, as a glyph drawn from a path
+  // does: blue under /ca 0.5 on white is 128, 128, 255, not 192, 192, 255.
+  const mask = streamObject('/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 1 /ImageMask true', Buffer.alloc(8), true)
+  const glyphPdf = (proc, alpha) =>
+    buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /T3 5 0 R >> /ExtGState << /GS << /ca ${alpha} >> >> >> >>`,
+      streamObject('', '/GS gs 0 0 1 rg BT /T3 60 Tf 20 20 Td (A) Tj ET'),
+      '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /CharProcs << /g 6 0 R >> /Encoding << /Type /Encoding /Differences [65 /g] >> /FirstChar 65 /LastChar 65 /Widths [1] /Resources << /XObject << /Im 7 0 R >> >> >>',
+      streamObject('', `1 0 0 0 1 1 d1 ${proc}`),
+      mask,
+    ])
+  const glyphs = [
+    ['an image mask', '/Im Do'],
+    ['an inline image mask', 'BI /W 8 /H 8 /BPC 1 /IM true ID\n\0\0\0\0\0\0\0\0\nEI'],
+    ['a path', '0 0 1 1 re f'],
+  ]
+  for (const [label, proc] of glyphs) {
+    for (const [alpha, level] of [[0.5, 128], [1, 0]]) {
+      const [b, g, r] = withDoc(glyphPdf(proc, alpha), (doc) => pixelAt(doc, 50, 50))
+      assert.ok(b === 255 && Math.abs(g - level) <= 2 && Math.abs(r - level) <= 2, `a glyph drawn from ${label} under /ca ${alpha}: PDFium rendered ${[r, g, b]}`)
+    }
+  }
+}
+
 // A letter page drawing |content| with a Type 3 font as /T3, object 5, whose
 // /Differences are |differences| and whose every glyph name in |names| draws
 // one procedure, object 6. |fontExtra| goes in the font dictionary, and

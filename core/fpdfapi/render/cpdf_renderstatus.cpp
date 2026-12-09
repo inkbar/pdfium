@@ -1171,10 +1171,13 @@ bool CPDF_RenderStatus::ProcessType3Text(CPDF_TextObject* textobj,
       continue;
     }
 
+    // Inkbar(type3-alpha): the mask holds coverage alone. SetBitMask() below
+    // applies the fill colour and its alpha, so compositing with |fill_argb|
+    // here applied the fill opacity a second time.
     bitmap->CompositeMask(
         point->x, point->y, glyph.glyph_->GetBitmap()->GetWidth(),
         glyph.glyph_->GetBitmap()->GetHeight(), glyph.glyph_->GetBitmap(),
-        fill_argb, /*src_left=*/0, /*src_top=*/0, BlendMode::kNormal);
+        0xFFFFFFFF, /*src_left=*/0, /*src_top=*/0, BlendMode::kNormal);
   }
   device_->SetBitMask(std::move(bitmap), rect.left, rect.top, fill_argb);
   return true;
