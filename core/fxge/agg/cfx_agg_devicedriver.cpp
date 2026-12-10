@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <bit>
 #include <utility>
+#include <vector>
 
 #include "build/build_config.h"
 #include "core/fxcrt/check.h"
@@ -374,10 +375,25 @@ void RasterizeStroke(agg::rasterizer_scanline_aa* rasterizer,
   if (should_apply_dash_pattern) {
     using DashConverter = agg::conv_dash<agg::path_storage>;
     DashConverter dash(*path_data);
-    for (float dash_len : dash_array) {
-      if (dash_len <= 0.000001f) {
-        dash_len = 0.1f;
+    // Inkbar(dotted-line): AGG draws nothing for a dash of no length, so
+    // upstream makes one 0.1 units long. It left the entry after it alone,
+    // which made every cycle 0.1 units longer and spread the dots of a dotted
+    // line. The entry after it now gives that length up when it has it to
+    // spare, so the cycle keeps the length the file gives.
+    constexpr float kShortestDash = 0.1f;
+    std::vector<float> lengths(dash_array);
+    for (size_t i = 0; i < lengths.size(); ++i) {
+      if (lengths[i] > 0.000001f) {
+        continue;
       }
+      const float grown = kShortestDash - std::max(lengths[i], 0.0f);
+      lengths[i] = kShortestDash;
+      float& next = lengths[(i + 1) % lengths.size()];
+      if (next >= 2 * kShortestDash) {
+        next -= grown;
+      }
+    }
+    for (float dash_len : lengths) {
       dash.add_dash(fabs(dash_len * scale));
     }
     dash.dash_start(pGraphState->dash_phase() * scale);

@@ -3744,6 +3744,24 @@ const spell = (codes) => String.fromCodePoint(...codes)
   }
 }
 
+{
+  // A dotted line, round caps on dashes of no length, keeps the spacing the
+  // file gives: with [0 10] the fifty-first dot is 500 units from the first.
+  // Dots 10.1 units apart would put it half a cycle further on.
+  const dashedPdf = (dash) =>
+    buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 600] /Contents 4 0 R >>',
+      streamObject('', `1 J 4 w ${dash} 0 d 50 5 m 50 595 l S`),
+    ])
+  for (const dash of ['[0 10]', '[2 8]', '[0 10 0 10]']) {
+    const [on] = withDoc(dashedPdf(dash), (doc) => pixelAt(doc, 50, 505))
+    const [off] = withDoc(dashedPdf(dash), (doc) => pixelAt(doc, 50, 510))
+    assert.ok(on <= 40 && off >= 215, `a line dashed ${dash}: PDFium rendered ${on} on the fifty-first dot and ${off} after it`)
+  }
+}
+
 // A letter page drawing |content| with a Type 3 font as /T3, object 5, whose
 // /Differences are |differences| and whose every glyph name in |names| draws
 // one procedure, object 6. |fontExtra| goes in the font dictionary, and
