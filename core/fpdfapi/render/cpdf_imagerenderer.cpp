@@ -116,6 +116,9 @@ bool CPDF_ImageRenderer::StartRenderDIBBase() {
       }
     }
     fill_argb_ = render_status_->GetFillArgb(image_object_);
+    // Inkbar(mask-alpha): the fill colour of a mask already carries the fill
+    // opacity, so applying |alpha_| as well drew the mask at its square.
+    alpha_ = 1.0f;
   } else if (GetRenderOptions().ColorModeIs(CPDF_RenderOptions::kGray)) {
     RetainPtr<CFX_DIBitmap> pClone = dibbase_->Realize();
     if (!pClone) {

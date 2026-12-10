@@ -1089,7 +1089,10 @@ bool CPDF_RenderStatus::ProcessType3Text(CPDF_TextObject* textobj,
         status.SetOptions(options);
         status.SetTransparency(pForm->GetTransparency());
         status.SetType3Char(pType3Char);
-        status.SetFillColor(fill_argb);
+        // Inkbar(type3-alpha): the glyph is drawn opaque and the text's fill
+        // opacity is applied to the whole of it below. Carried in the fill
+        // colour alone, it missed every object that sets its own colour.
+        status.SetFillColor(fill_argb | 0xFF000000);
         status.SetDropObjects(drop_objects_);
         status.SetFormResource(std::move(pFormResource));
         status.Initialize(this, pStates.get());
@@ -1097,6 +1100,8 @@ bool CPDF_RenderStatus::ProcessType3Text(CPDF_TextObject* textobj,
         status.type3_font_cache_.emplace_back(pType3Font);
         matrix.Translate(-rect.left, -rect.top);
         status.RenderObjectList(pForm, matrix);
+        // The half keeps the truncation in MultiplyAlpha() at |fill_alpha|.
+        bitmap->MultiplyAlpha((fill_alpha + 0.5f) / 255.0f);
         device_->SetDIBits(bitmap_device->GetBitmap(), rect.left, rect.top);
       }
     } else if (pType3Char->GetBitmap()) {
