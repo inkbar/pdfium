@@ -3745,6 +3745,40 @@ const spell = (codes) => String.fromCodePoint(...codes)
 }
 
 {
+  // The fill opacity reaches a Type 3 glyph that sets its own colour (d0),
+  // and an image mask on a page or in a form takes it once: blue under
+  // /ca 0.5 on white is 128, 128, 255 each time.
+  const mask = streamObject('/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 1 /ImageMask true', Buffer.alloc(8), true)
+  const pdf = (content, proc, alpha) =>
+    buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /T3 5 0 R >> /XObject << /Im 7 0 R /Fm 8 0 R >> /ExtGState << /GS << /ca ${alpha} >> >> >> >>`,
+      streamObject('', `/GS gs 0 0 1 rg ${content}`),
+      '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /CharProcs << /g 6 0 R >> /Encoding << /Type /Encoding /Differences [65 /g] >> /FirstChar 65 /LastChar 65 /Widths [1] /Resources << /XObject << /Im 7 0 R >> >> >>',
+      streamObject('', proc),
+      mask,
+      streamObject('/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Im 7 0 R >> >>', 'q 60 0 0 60 20 20 cm /Im Do Q'),
+    ])
+  const text = 'BT /T3 60 Tf 20 20 Td (A) Tj ET'
+  const cases = [
+    ['a glyph that sets its own colour', text, '1 0 d0 0 0 1 rg 0 0 1 1 re f'],
+    ['a glyph that sets its own colour for an image mask', text, '1 0 d0 0 0 1 rg /Im Do'],
+    ['a d0 glyph that sets no colour', text, '1 0 d0 0 0 1 1 re f'],
+    ['an image mask on the page', 'q 60 0 0 60 20 20 cm /Im Do Q', '1 0 d0'],
+    ['an inline image mask on the page', 'q 60 0 0 60 20 20 cm BI /W 8 /H 8 /BPC 1 /IM true ID\n\0\0\0\0\0\0\0\0\nEI Q', '1 0 d0'],
+    ['a skewed image mask on the page', 'q 60 10 -10 60 25 15 cm /Im Do Q', '1 0 d0'],
+    ['an image mask in a form', '/Fm Do', '1 0 d0'],
+  ]
+  for (const [label, content, proc] of cases) {
+    for (const [alpha, level] of [[0.5, 128], [1, 0]]) {
+      const [b, g, r] = withDoc(pdf(content, proc, alpha), (doc) => pixelAt(doc, 50, 50))
+      assert.ok(b === 255 && Math.abs(g - level) <= 3 && Math.abs(r - level) <= 3, `${label} under /ca ${alpha}: PDFium rendered ${[r, g, b]}`)
+    }
+  }
+}
+
+{
   // A dotted line, round caps on dashes of no length, keeps the spacing the
   // file gives: with [0 10] the fifty-first dot is 500 units from the first.
   // Dots 10.1 units apart would put it half a cycle further on.
