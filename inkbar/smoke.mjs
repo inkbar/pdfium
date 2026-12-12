@@ -2388,6 +2388,26 @@ const zeros = (r) => [r.textChars, r.imagesNotBlank, r.paths, r.patternContent, 
   assert.equal(region.textChars, 0, `a glyph box 0.5 pt into a rotated thin region: ${JSON.stringify(region)}`)
 }
 
+// does not count a line whose line spacing alone reaches into the region
+{
+  // Helvetica at 12 pt on a baseline at y = 120: the font's descent ends
+  // near y = 117.5 and none of these glyphs has ink below y = 119.8. A region
+  // whose top is at 119.2 reaches 1.7 pt into the line's spacing, past the
+  // 1 pt the second test shrinks it by, and touches no ink.
+  const upright = onePagePdf('BT /F1 12 Tf 50 120 Td (Pae1) Tj ET')
+  const [spacing] = withDoc(upright, (doc) => inspectPage(doc, 0, [[45, 95, 230, 119.2]]))
+  assert.equal(spacing.textChars, 0, `a region in the line spacing under a line: ${JSON.stringify(spacing)}`)
+  const [crossing] = withDoc(upright, (doc) => inspectPage(doc, 0, [[45, 95, 230, 122]]))
+  assert.equal(crossing.textChars, 4, `a region across the baseline: ${JSON.stringify(crossing)}`)
+  // The same line turned a quarter turn, reading up the page from (120, 50):
+  // its spacing lies to the right of x = 120.
+  const sideways = onePagePdf('BT /F1 12 Tf 0 1 -1 0 120 50 Tm (Pae1) Tj ET')
+  const [beside] = withDoc(sideways, (doc) => inspectPage(doc, 0, [[120.8, 45, 160, 150]]))
+  assert.equal(beside.textChars, 0, `a region in the line spacing beside a sideways line: ${JSON.stringify(beside)}`)
+  const [across] = withDoc(sideways, (doc) => inspectPage(doc, 0, [[118, 45, 160, 150]]))
+  assert.equal(across.textChars, 4, `a region across a sideways baseline: ${JSON.stringify(across)}`)
+}
+
 // counts a path that crosses the region where its dash pattern leaves a gap
 {
   const source = onePagePdf('[2 200] 0 d 2 w 50 150 m 350 150 l S')
