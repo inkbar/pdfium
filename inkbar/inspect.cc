@@ -3049,9 +3049,20 @@ class Walker {
   int in_group_ = 0;
 };
 
-// The second test for page text: the boxes PDFium's text extraction gives
-// each character (its tight and loose boxes together), against the shrunk
-// regions. Text extraction reads the page content and its forms.
+// Whether text placed by |m| runs along the page's x axis, or along its y
+// axis.
+bool AlongX(const CFX_Matrix& m) {
+  return fabsf(m.b) < 1e-5f && fabsf(m.c) < 1e-5f;
+}
+bool AlongY(const CFX_Matrix& m) {
+  return fabsf(m.a) < 1e-5f && fabsf(m.d) < 1e-5f;
+}
+
+// The second test for page text: the box PDFium's text extraction gives each
+// character, against the shrunk regions. The box is the tight box, widened
+// along the line to the loose box when the line is upright or sideways, and
+// the two boxes together for any other text. Text extraction reads the page
+// content and its forms.
 unsigned ExtractedChars(Context* context, const Entry& entry) {
   if (!context->text_page) {
     context->text_page = std::make_unique<CPDF_TextPage>(context->page, false);
@@ -3080,7 +3091,23 @@ unsigned ExtractedChars(Context* context, const Entry& entry) {
     if (box.IsEmpty()) {
       box = loose;
     } else if (!loose.IsEmpty()) {
-      box.Union(loose);
+      // The loose box runs from the font's descent to its ascent, past the
+      // glyph's ink, so a mark that only reaches into the line spacing of
+      // the next line would count that line. Along an upright or sideways
+      // line the loose box widens the tight one along the line only.
+      const CFX_Matrix& matrix = info.matrix();
+      const CPDF_TextObject* object = info.text_object();
+      RetainPtr<CPDF_Font> font = object ? object->GetFont() : nullptr;
+      const bool horizontal = font && !font->IsVertWriting();
+      if (horizontal && AlongX(matrix)) {
+        box.left = std::min(box.left, loose.left);
+        box.right = std::max(box.right, loose.right);
+      } else if (horizontal && AlongY(matrix)) {
+        box.bottom = std::min(box.bottom, loose.bottom);
+        box.top = std::max(box.top, loose.top);
+      } else {
+        box.Union(loose);
+      }
     }
     if (!box.IsEmpty() && QuadMeetsAny(QuadFromRect(box), entry.second)) {
       ++count;
