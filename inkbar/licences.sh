@@ -62,6 +62,7 @@ library_licences() {
     name="$(field Name "$readme")"
     [[ -n "$name" ]] || name="${lib#third_party/}"
     IFS=',' read -ra files <<< "$(field 'License File' "$readme")"
+    (( ${#files[@]} > 0 )) || fail "$readme names no licence file."
     for file in "${files[@]}"; do
       file="$(echo "$file" | tr -d '[:space:]')"
       [[ -n "$file" ]] || continue

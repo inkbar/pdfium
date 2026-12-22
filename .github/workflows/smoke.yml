@@ -1,8 +1,8 @@
 name: smoke
 
-# Builds the module and the native libraries from a pull request and runs their smoke tests, so a failure shows before the
-# merge. The release workflow runs the same build and test again on main. A pull request that
-# changes only Markdown is not built.
+# Builds the module and the native libraries from a pull request and runs their smoke tests, so a
+# failure shows before the merge. The release workflow runs the same builds and tests again on
+# main. A pull request that changes only Markdown is not built.
 on:
   pull_request:
     paths-ignore:

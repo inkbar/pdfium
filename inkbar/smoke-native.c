@@ -336,6 +336,86 @@ static void FindsWideCandidates(Bytes file) {
   FPDF_CloseDocument(doc);
 }
 
+static FPDF_DOCUMENT OpenText(const char* pdf) {
+  return Open((Bytes){(unsigned char*)pdf, strlen(pdf)});
+}
+
+#define PDF_HEAD                                            \
+  "%PDF-1.7\n"                                              \
+  "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"    \
+  "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n" \
+  "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+#define PDF_TAIL "trailer\n<< /Root 1 0 R /Size 9 >>\n%%EOF\n"
+
+// A form tagged as an overlay that draws text and a mid-blue box over it. As
+// a candidate it says what it holds itself, or the text would go unreported:
+// the box is neither dark nor light enough to be a candidate of its own.
+static void ReportsWhatAnOverlayHolds(void) {
+  FPDF_DOCUMENT doc = OpenText(
+      PDF_HEAD
+      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+      "/Contents 4 0 R /Resources << /XObject << /Fm 5 0 R >> "
+      "/Font << /F1 7 0 R >> >> >>\nendobj\n"
+      "4 0 obj\n<< /Length 52 >>\nstream\n"
+      "BT /F1 12 Tf 30 50 Td (AB) Tj ET /Fm Do             \n"
+      "endstream\nendobj\n"
+      "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
+      "/INKB_Overlay true /Resources << /Font << /F1 7 0 R >> >> "
+      "/Length 76 >>\nstream\n"
+      "BT /F1 12 Tf 30 50 Td (SECRET) Tj ET 0.2 0.4 0.8 rg 20 40 80 30 re f     \n"
+      "endstream\nendobj\n" PDF_TAIL);
+  ExpectSameReport(doc, NULL);
+  char* report = InspectEx(doc, NULL, INK_INSPECT_WIDE_CANDIDATES);
+  EXPECT(Occurrences(report, "\"kind\"") == 1);
+  EXPECT(Occurrences(report, "\"overlay\"") == 1);
+  EXPECT(Field(report, "textChars") == 2);
+  EXPECT(Field(report, "markedTextChars") == 6);
+  EXPECT(Field(report, "markedPaths") == 1);
+  INK_Inspect_Free(report);
+  FPDF_CloseDocument(doc);
+}
+
+// A stamp that moves a form into view, the form tagged as a copy of the page
+// (and in |tags| perhaps as an overlay). With a flag the text counts where
+// the stamp shows it.
+static void ReadsAForgedPageCopy(const char* tags, const char* field) {
+  char pdf[1600];
+  snprintf(pdf, sizeof(pdf),
+           "%s3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+           "/Annots [4 0 R] >>\nendobj\n"
+           "4 0 obj\n<< /Type /Annot /Subtype /Stamp /Rect [0 0 200 200] "
+           "/AP << /N 5 0 R >> >>\nendobj\n"
+           "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
+           "/Resources << /XObject << /Fm 6 0 R >> >> /Length 38 >>\nstream\n"
+           "q 1 0 0 1 -500 -500 cm /Fm Do Q       \n"
+           "endstream\nendobj\n"
+           "6 0 obj\n<< /Type /XObject /Subtype /Form /BBox [500 500 700 700] "
+           "%s /Resources << /Font << /F1 7 0 R >> >> /Length 38 >>\nstream\n"
+           "BT /F1 12 Tf 530 550 Td (SECRET) Tj ET\n"
+           "endstream\nendobj\n%s",
+           PDF_HEAD, tags, PDF_TAIL);
+  FPDF_DOCUMENT doc = OpenText(pdf);
+  FS_RECTF shown = {20, 70, 120, 40};
+  ExpectSameReport(doc, &shown);
+  char* report = InspectEx(doc, &shown, INK_INSPECT_COUNT_MARKED);
+  EXPECT(Field(report, field) == 6);
+  INK_Inspect_Free(report);
+  FPDF_CloseDocument(doc);
+}
+
+// An ink line that runs along an axis can have a /Rect with no height.
+static void FindsAFlatInkLine(Bytes file) {
+  FPDF_DOCUMENT doc = Open(file);
+  FPDF_PAGE page = FPDF_LoadPage(doc, 0);
+  AddShape(page, FPDF_ANNOT_INK, (FS_RECTF){10, 55, 100, 55}, -1);
+  FPDF_ClosePage(page);
+  char* report = InspectEx(doc, NULL, INK_INSPECT_WIDE_CANDIDATES);
+  EXPECT(Occurrences(report, "\"annotation-ink\"") == 1);
+  EXPECT(Field(report, "textChars") > 0);
+  INK_Inspect_Free(report);
+  FPDF_CloseDocument(doc);
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: smoke-native <file.pdf>\n");
@@ -349,6 +429,11 @@ int main(int argc, char** argv) {
   CountsMarkedContent(file);
   CountsMarkedPatterns();
   FindsWideCandidates(file);
+  FindsAFlatInkLine(file);
+  ReadsAForgedPageCopy("/INKB_PageCopy true", "annotationText");
+  ReadsAForgedPageCopy("/INKB_PageCopy true /INKB_Overlay true",
+                       "markedTextChars");
+  ReportsWhatAnOverlayHolds();
   INK_Destroy();
   free(file.data);
   puts("smoke-native: ok");

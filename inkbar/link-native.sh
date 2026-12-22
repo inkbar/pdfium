@@ -86,4 +86,5 @@ source inkbar/licences.sh
   NINJA="$(command -v ninja)" library_licences "$BUILD" "$OUT/obj/deps"
 } > "$OUT/THIRD_PARTY_LICENSES"
 rm -r "$OUT/obj" "$OUT/smoke-native.o"
+"$CXX" --version | head -n 1 > "$OUT/compiler"
 ls -l "$OUT"

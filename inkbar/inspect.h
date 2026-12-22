@@ -47,20 +47,27 @@ char* INK_Inspect_Page(FPDF_DOCUMENT doc,
 // shadings, and what the cells of tiling patterns hold). A file from
 // elsewhere can carry the tag on a form that is no overlay, so a region with
 // a marked count is not known to be clear. Without regions the flag does
-// nothing: the candidates' counts trust no tag.
+// nothing: the candidates' counts trust no /INKB_Overlay.
 #define INK_INSPECT_COUNT_MARKED 1
 // Without regions: more candidates, after those INK_Inspect_Page lists.
 //   "annotation-shape": a Square, Circle or Polygon annotation with an
 //     interior colour that is not near white (every channel at least 245 of
 //     255), unless it is listed as "annotation-box" already. Its /Rect;
-//   "annotation-ink": an Ink annotation. Its /Rect;
+//   "annotation-ink": an Ink annotation. Its /Rect, or a box around its
+//     strokes when that has no width or no height;
 //   "overlay": a form in the page content, at any depth, tagged
-//     /INKB_Overlay, whatever it draws. Its /BBox on the page.
-// With regions the flag does nothing.
+//     /INKB_Overlay, whatever it draws. Its /BBox on the page. The three
+//     "marked" fields above say what the form itself holds there: text drawn
+//     and then covered inside one form lies under nothing else.
+// With regions the flag does nothing. A Square drawn as one opaque box is an
+// "annotation-box" whatever its colour, near white included, as without it.
 #define INK_INSPECT_WIDE_CANDIDATES 2
 
 // As INK_Inspect_Page, with |flags|. With flags 0 it returns exactly what
-// INK_Inspect_Page returns. NULL also for a flag not named above.
+// INK_Inspect_Page returns. With any flag, a form in an annotation tagged
+// /INKB_PageCopy counts both in the page's coordinates, as it does there, and
+// where the annotation shows it, so what it holds can count twice. NULL also
+// for a flag not named above.
 char* INK_Inspect_PageEx(FPDF_DOCUMENT doc,
                          int page_index,
                          const float* quads,

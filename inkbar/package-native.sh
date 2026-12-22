@@ -17,6 +17,7 @@ OUT=inkbar/out
 BUILD="out/embedpdf-runtime/$TARGET"
 LIB="$OUT/$TARGET/libinkbar-pdfium.a"
 LICENSES="$OUT/$TARGET/THIRD_PARTY_LICENSES"
+COMPILER="$OUT/$TARGET/compiler"
 ARCHIVE="$OUT/inkbar-pdfium-$TARGET-$TAG.tar.gz"
 CC="${CC:-cc}"
 
@@ -24,7 +25,7 @@ fail() {
   echo "package-native.sh: $*" >&2
   exit 1
 }
-for f in "$LIB" "$LICENSES" "$BUILD/args.gn" "$OUT/manifest.json"; do
+for f in "$LIB" "$LICENSES" "$COMPILER" "$BUILD/args.gn" "$OUT/manifest.json"; do
   [[ -f "$f" ]] || fail "$f not found."
 done
 [[ "$(jq -r .version "$OUT/manifest.json")" == "$TAG" ]] ||
@@ -49,7 +50,9 @@ done < "$SCRATCH/headers"
 
 # The arguments are this build's own. The rest is the release's, the module's hash included.
 jq --arg target "$TARGET" --arg gnArgs "$(tr '\n' ' ' < "$BUILD/args.gn" | sed 's/ $//')" \
-  '.gnArgs = $gnArgs | .target = $target' "$OUT/manifest.json" > "$STAGE/manifest.json"
+  --arg compiler "$(cat "$COMPILER")" --arg librarySha256 "$(sha256sum "$LIB" | cut -d' ' -f1)" \
+  '.gnArgs = $gnArgs | . + {target: $target, compiler: $compiler, librarySha256: $librarySha256}' \
+  "$OUT/manifest.json" > "$STAGE/manifest.json"
 
 # Fixed order, owner, modes and mtime keep the archive reproducible. gzip -n drops the timestamp.
 tar --sort=name --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' --mtime='@0' -C "$STAGE" -cf - \
