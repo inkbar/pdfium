@@ -24,6 +24,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check the public header
+        run: inkbar/check-header.sh
+
       - name: Free disk space
         run: |
           df -h /

@@ -175,7 +175,8 @@ FPDF_ANNOTATION INK_Annot_Popup(FPDF_PAGE page, FPDF_ANNOTATION annot);
 }  // extern "C"
 #endif
 
-#ifdef __cplusplus
+// For Inkbar's own sources; inkbar.h leaves it out.
+#if defined(__cplusplus) && !defined(INKBAR_INKBAR_H_)
 #include <stdint.h>
 
 #include "core/fxcrt/retain_ptr.h"

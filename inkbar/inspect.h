@@ -54,7 +54,8 @@ void INK_Inspect_Free(char* report);
 }  // extern "C"
 #endif
 
-#ifdef __cplusplus
+// For Inkbar's own sources; inkbar.h leaves it out.
+#if defined(__cplusplus) && !defined(INKBAR_INKBAR_H_)
 #include <array>
 #include <vector>
 

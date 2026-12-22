@@ -19,6 +19,7 @@ Everything Inkbar adds lives under `inkbar/`. Changes to files outside that dire
 | File | Contents |
 | --- | --- |
 | `shim.c` | What a JavaScript host needs and PDFium's C API leaves to the embedder: starting the library, saving to memory, form-fill setup. |
+| `inkbar.h`, `check-header.sh` | The one header a native program includes, and the check that it matches `exports.txt` and `shim.c`. |
 | `appearance.h`, `appearance.cc` | `INK_Appearance_*` and `INK_Annot_*`. They build a Form XObject from content the caller draws, name its fonts, opacities, blend modes (`/BM /Normal` or `/BM /Multiply`, so a redrawn highlight can multiply over the page as the file's own did), images, pages and nested forms, and install it as an annotation's `/AP /N`. They also store Inkbar's annotation data as a Flate stream under `/INKB_Gloss`. Four calls serve an update of an annotation in place, beside PDFium's own setters: `INK_Annot_RemoveKey` removes a key from a markup annotation's dictionary and refuses `/Type`, `/Subtype`, `/Rect`, `/P` and `/Parent`, and every key of a widget, which is often merged with its field; `INK_Annot_SetFringe` writes `/RD` (left, top, right and bottom insets from `/Rect`, as ISO 32000 orders them) on a FreeText, Square, Circle or Caret, and refuses any other subtype and a negative or non-finite value; `INK_Annot_MoveToEnd` moves the annotation's reference to the end of its page's `/Annots`, keeping its object, and refuses an annotation written inline or listed twice (when pages share one indirect `/Annots` array, the move reorders it for each of them, and their places shift); `INK_Annot_Popup` gives the handle of the pop-up `/Popup` names, when that is a reference to another dictionary with `/Subtype /Popup` listed once in the same page's `/Annots`. No call is added to drop the rollover and down appearances: `INK_Annot_SetAppearance` replaces the whole `/AP` with one holding `/N` alone. Upstream's `FPDFAnnot_SetAP` with a NULL value does remove one mode in this fork (`/AP` itself for the normal mode, else `/R` or `/D`), but it is not exported. |
 | `redact.h`, `redact.cc` | `INK_Redact_*`. `INK_Redact_SetOverlay` gives a redact annotation its overlay, tagged `/INKB_Overlay true`. `INK_Redact_ApplyPage` applies the redact annotations it is given through `EPDFPage_ApplyRedactions` and regenerates the page content. `INK_Redact_Unremovable`, called before an apply, counts what is painted under each region that the apply cannot rewrite (see below). `INK_Redact_ApplyPage` asks the same of the marks it applies and returns -1, changing nothing, when anything counts. |
 | `sanitize.h`, `sanitize.cc` | `INK_Sanitize`. It removes metadata, attached files, scripts, thumbnails and private application data from every object of a document. |
@@ -70,6 +71,12 @@ The checkout is mounted into the container. `scripts/embedpdf-runtime/build-targ
 The binary is single-threaded.
 
 Current size of `inkbar-pdfium.wasm`: 7,161,124 bytes raw, 3,009,891 bytes gzipped at level 9. It exports 117 functions. The budget is 3,256,192 bytes gzipped.
+
+## The public header
+
+A native program includes `inkbar/inkbar.h`, from C or C++. It includes PDFium's public headers and every `inkbar/*.h` header that declares an `INK_*` function, and declares the functions of `shim.c` itself. `inkbar/check-header.sh` fails when a function in `exports.txt` is missing from it, when it does not compile as C or C++, or when it gives a function of `shim.c` another signature. The smoke workflow runs the check.
+
+Make every call from one thread per process. The registered fallback fonts and the log of missing ones belong to the process and have no lock. A native build keeps PDFium's own globals per thread, which does not protect them. Call `INK_Init` once, before anything else.
 
 ## The redaction check
 

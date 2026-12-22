@@ -44,6 +44,10 @@ int INK_Sanitize(FPDF_DOCUMENT doc,
 
 #ifdef __cplusplus
 }  // extern "C"
+#endif
+
+// For Inkbar's own sources; inkbar.h leaves it out.
+#if defined(__cplusplus) && !defined(INKBAR_INKBAR_H_)
 
 class CPDF_Document;
 
