@@ -15,8 +15,10 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Three jobs, so that nothing is published unless every archive was built and tested: the module,
+# then the native libraries, whose archives carry the module's manifest, then the release.
 jobs:
-  release:
+  module:
     if: >-
       github.ref == 'refs/heads/main' && (
         github.event_name == 'workflow_dispatch' ||
@@ -27,6 +29,8 @@ jobs:
     timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +40,7 @@ jobs:
         run: git remote add upstream https://pdfium.googlesource.com/pdfium
 
       - name: Choose the tag
+        id: tag
         run: |
           released="$(git tag --points-at HEAD --list 'v*' | head -n 1)"
           if [[ -n "$released" ]]; then
@@ -44,6 +49,7 @@ jobs:
           fi
           TAG="$(inkbar/next-tag.sh)"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Releasing $TAG" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Free disk space
@@ -71,12 +77,86 @@ jobs:
             echo "Upstream commit: $(jq -r .upstreamCommit inkbar/out/manifest.json)"
             echo "Chromium branch: $(jq -r .chromiumBranch inkbar/out/manifest.json)"
             echo "Gzipped module size: $(jq -r .wasmGzipBytes inkbar/out/manifest.json) bytes"
-            echo "Archive SHA-256: $SHA"
+            echo "SHA-256 of inkbar-pdfium-wasm32-$TAG.tar.gz: $SHA"
           } > inkbar/out/notes.txt
           cat inkbar/out/notes.txt
           df -h /
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module
+          if-no-files-found: error
+          path: |
+            inkbar/out/inkbar-pdfium-wasm32-${{ env.TAG }}.tar.gz
+            inkbar/out/manifest.json
+            inkbar/out/notes.txt
+
+  native:
+    needs: module
+    strategy:
+      matrix:
+        include:
+          - target: linuxmusl-x64
+            runner: ubuntu-latest
+          - target: linuxmusl-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      TAG: ${{ needs.module.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build
+        run: CONTAINER=docker inkbar/build-native.sh ${{ matrix.target }}
+
+      - name: Smoke test
+        run: inkbar/out/${{ matrix.target }}/smoke-native testing/resources/hello_world.pdf
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: module
+          path: module
+
+      - name: Package
+        run: |
+          cp module/manifest.json inkbar/out/
+          inkbar/package-native.sh ${{ matrix.target }} "$TAG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          if-no-files-found: error
+          path: inkbar/out/inkbar-pdfium-${{ matrix.target }}-${{ env.TAG }}.tar.gz
+
+  publish:
+    needs: [module, native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.module.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
       - name: Publish the release
         run: |
-          gh release create "$TAG" "inkbar/out/inkbar-pdfium-wasm32-$TAG.tar.gz" \
-            --target "$GITHUB_SHA" --title "$TAG" --notes-file inkbar/out/notes.txt
+          for target in linuxmusl-x64 linuxmusl-arm64; do
+            archive="inkbar-pdfium-$target-$TAG.tar.gz"
+            echo "SHA-256 of $archive: $(sha256sum "$archive" | cut -d' ' -f1)" >> notes.txt
+          done
+          cat notes.txt
+          gh release create "$TAG" "inkbar-pdfium-wasm32-$TAG.tar.gz" \
+            "inkbar-pdfium-linuxmusl-x64-$TAG.tar.gz" "inkbar-pdfium-linuxmusl-arm64-$TAG.tar.gz" \
+            --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.txt

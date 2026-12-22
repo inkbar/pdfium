@@ -33,11 +33,12 @@ Everything Inkbar adds lives under `inkbar/`. Changes to files outside that dire
 | `report.h`, `report.cc` | What `annots.cc` and `form.cc` share: a text string written as text, or as `{ "bytes": "<hex>" }` when it is neither UTF-16 nor UTF-8 with a byte order mark nor PDFDocEncoding, references, number and name arrays, rectangles, appearance states, borders, the JavaScript of an action chain, a font's `/BaseFont` through `/DR`, the bounded decode of saved data, and the caps. |
 | `json.h` | The JSON writing `text.cc`, `links.cc` and `report.cc` share, so they escape strings, cut them and write numbers the same way. |
 | `exports.txt` | The export allowlist. |
-| `build.sh`, `link.sh` | The build. |
-| `smoke.mjs` | The smoke check. |
+| `build.sh`, `link.sh` | The build of the WebAssembly module. |
+| `build-native.sh`, `compile-native.sh`, `link-native.sh` | The build of the native library. |
+| `smoke.mjs`, `smoke-native.c` | The smoke checks of the module and of the native library. |
 | `testdata/` | Files from Inkbar's own test fixtures that the smoke check reads: `form-fields.pdf`, a form with every field kind; `saved-annotations.pdf`, its AES-256 copy `saved-annotations-encrypted.pdf` and `saved-encrypted.pdf` (AES; both with user password `inkbar`), annotations Inkbar wrote with their saved data; `standard-callout.pdf` and `callout-encrypted.pdf` (AES-256, empty user password), a free text callout. Hand-built for the smoke check, with AES-256 copies made by qpdf (empty user password): `annotation-update.pdf` and `annotation-update-encrypted.pdf`, a square with a key PDFium does not know, free texts whose `/RC` is a string and a stream, a note with a pop-up, annotations with values of `/Rotate` and `/RT` of each type, annotations with `/DS` and with appearances whose `/ExtGState` sets alpha and blend modes, notes whose text strings carry language escapes, appearances that paint forms, and a page for what an appearance draws (text placed with `Td`, `TD`, `T*` and `Tm`, inside a form with a `/Matrix` and in a `/BBox` that differs from `/Rect`, fonts that differ from the one `/DA` names and fonts with a font file, borders stroked in one colour and in two, and graphics states set only inside a form, one form deep and two); `signature-last-encrypted.pdf`, the smoke check's form of 20,000 text fields and a signature field last, written with object streams. |
 | `sample.mjs` | Writes `inkbar/out/sample.pdf`, one annotation of each kind Inkbar writes, each with a hand-drawn appearance. Opening it in a viewer shows whether that viewer keeps the appearance or redraws its own. |
-| `package.sh`, `write-manifest.sh` | The release archive and its manifest. |
+| `package.sh`, `package-native.sh`, `licences.sh`, `write-manifest.sh` | The release archives, the licence texts in them and the manifest. |
 | `size-budget.txt` | The size budget. |
 
 ## Build
@@ -71,6 +72,27 @@ The checkout is mounted into the container. `scripts/embedpdf-runtime/build-targ
 The binary is single-threaded.
 
 Current size of `inkbar-pdfium.wasm`: 7,161,124 bytes raw, 3,009,891 bytes gzipped at level 9. It exports 117 functions. The budget is 3,256,192 bytes gzipped.
+
+## The native build
+
+`inkbar/build-native.sh linuxmusl-x64` or `linuxmusl-arm64` builds a static library for Linux servers, linked against musl. The target must be the machine's own architecture.
+
+```sh
+inkbar/build-native.sh linuxmusl-x64
+inkbar/out/linuxmusl-x64/smoke-native testing/resources/hello_world.pdf
+```
+
+It uses two containers, both pinned by digest. The Ubuntu one of `build.sh` fetches the dependencies. An Alpine one then builds `libembedpdf.a` with Alpine's GCC (`compile-native.sh`), and compiles Inkbar's sources with the flags GN gave PDFium's own (`link-native.sh`). It also builds the GN revision PDFium asks for, once, because GN's published binary needs glibc.
+
+| File in `inkbar/out/<target>/` | Contents |
+| --- | --- |
+| `libinkbar-pdfium.a` | PDFium's objects and Inkbar's, in one archive. |
+| `smoke-native` | The smoke check, a static program linked against that archive, so the link fails when a symbol is missing. |
+| `THIRD_PARTY_LICENSES` | The licences of the libraries in the archive. |
+
+A program that uses the library links it with a C++ runtime for musl. The library is built with GCC and libstdc++, and neither is in the archive.
+
+When the dependencies need fetching, run the build with `HEAD` detached and no changes to tracked files. `gclient` rebases a branch that is checked out.
 
 ## The public header
 
@@ -246,7 +268,7 @@ The `upstream` workflow runs every Monday. It writes the number of upstream comm
 
 ## Pull requests
 
-The smoke workflow builds the module from each pull request and runs the smoke check on it, so a failure shows before the merge. It also fails when the module is over the size budget or its exports differ from `inkbar/exports.txt`. A pull request that changes only Markdown is not built.
+The smoke workflow builds the module and both native libraries from each pull request and runs their smoke checks, so a failure shows before the merge. It also fails when the module is over the size budget or its exports differ from `inkbar/exports.txt`. A pull request that changes only Markdown is not built.
 
 ## Releases
 
@@ -256,13 +278,15 @@ The release workflow runs when a commit lands on `main` and its title starts wit
 
 The workflow names the release itself. `inkbar/next-tag.sh` prints `v<branch>.<n>`. `<branch>` is the highest Chromium branch number that is an ancestor of `HEAD`. `<n>` is one more than the last release on that branch, or 1 when the branch has none.
 
-The workflow builds the module, runs the smoke test and publishes `inkbar-pdfium-wasm32-<tag>.tar.gz` to a GitHub release. Publishing creates the tag, so a failed build leaves no tag behind. The release notes list the commits since the previous release, then the upstream commit, the Chromium branch, the gzipped size of the module and the SHA-256 of the archive.
+The workflow builds the module and the two native libraries, each native one on a machine of its own architecture, and runs their smoke tests. It then publishes `inkbar-pdfium-wasm32-<tag>.tar.gz`, `inkbar-pdfium-linuxmusl-x64-<tag>.tar.gz` and `inkbar-pdfium-linuxmusl-arm64-<tag>.tar.gz` to one GitHub release. Publishing creates the tag, so a failed build leaves no tag behind. The release notes list the commits since the previous release, then the upstream commit, the Chromium branch, the gzipped size of the module and the SHA-256 of each archive.
 
 The workflow refuses a commit that already has a release.
 
-The archive holds seven files: `inkbar-pdfium.wasm`, `inkbar-pdfium.mjs`, `exports.txt`, `manifest.json`, `LICENSE`, `NOTICE` and `THIRD_PARTY_LICENSES`. `manifest.json` records the tag, the fork and upstream commits, the Chromium branch, the Emscripten version, the GN arguments and the module's SHA-256 and gzipped size.
+The WebAssembly archive holds seven files: `inkbar-pdfium.wasm`, `inkbar-pdfium.mjs`, `exports.txt`, `manifest.json`, `LICENSE`, `NOTICE` and `THIRD_PARTY_LICENSES`. `manifest.json` records the tag, the fork and upstream commits, the Chromium branch, the Emscripten version, the GN arguments and the module's SHA-256 and gzipped size.
 
-`inkbar/package.sh` writes `THIRD_PARTY_LICENSES`. It reads Ninja's dependency log for the objects in `libembedpdf.a` and collects every directory under `third_party/` that their sources and headers come from. For each one it copies the files named on the `License File` line of its `README.chromium` or `README.pdfium`. It then adds the licences of Emscripten and of the C library, C++ library and compiler runtime that Emscripten links in. The script fails when a library has no licence file, so a new dependency cannot ship without its licence. It needs GNU tar, so it runs on Linux.
+A native archive holds `lib/libinkbar-pdfium.a`, `include/` (every header `inkbar/inkbar.h` reaches; put `include/` on the include path), `manifest.json`, `LICENSE`, `NOTICE` and `THIRD_PARTY_LICENSES`. Its manifest has the fields of the module's, with the native build's own GN arguments, and `target`. To verify an archive, compare its SHA-256 with the one in the release notes. `package-native.sh` unpacks each archive it writes and compiles a file against its headers alone.
+
+`inkbar/package.sh` writes `THIRD_PARTY_LICENSES`. It reads Ninja's dependency log for the objects in `libembedpdf.a` and collects every directory under `third_party/` that their sources and headers come from. For each one it copies the files named on the `License File` line of its `README.chromium` or `README.pdfium`. It then adds the licences of Emscripten and of the C library, C++ library and compiler runtime that Emscripten links in. The script fails when a library has no licence file, so a new dependency cannot ship without its licence. A native archive's `THIRD_PARTY_LICENSES` is collected the same way while the library is built, without those of the C and C++ libraries, which are not in it. It needs GNU tar, so it runs on Linux.
 
 `inkbar/write-manifest.sh` fails when the tag's branch part differs from the Chromium branch it finds.
 

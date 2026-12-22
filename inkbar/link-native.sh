@@ -3,7 +3,8 @@
 # Copyright 2026 Edward Coleridge Smith
 #
 # Archives PDFium's objects and Inkbar's into inkbar/out/<target>/libinkbar-pdfium.a, and links
-# inkbar/out/<target>/smoke-native against it. Usage: inkbar/link-native.sh <target>
+# inkbar/out/<target>/smoke-native against it. Collects the licences of the libraries in it in
+# inkbar/out/<target>/THIRD_PARTY_LICENSES. Usage: inkbar/link-native.sh <target>
 # Runs inside the build container, with the repository root as the working directory.
 set -euo pipefail
 
@@ -75,5 +76,14 @@ cp "$LIB" "$OUT/libinkbar-pdfium.a"
 # A static program needs every symbol, so this link fails when the archive is not complete.
 "$CC" -std=c11 -Wall -Werror -O2 -I. -c inkbar/smoke-native.c -o "$OUT/smoke-native.o"
 "$CXX" -static "$OUT/smoke-native.o" "$OUT/libinkbar-pdfium.a" -lm -lpthread -o "$OUT/smoke-native"
+
+# Here, because only the ninja that built the library reads its log for certain.
+source inkbar/licences.sh
+{
+  echo 'Third-party software in libinkbar-pdfium.a.'
+  echo 'Each section names a library and the file its licence text comes from.'
+  echo
+  NINJA="$(command -v ninja)" library_licences "$BUILD" "$OUT/obj/deps"
+} > "$OUT/THIRD_PARTY_LICENSES"
 rm -r "$OUT/obj" "$OUT/smoke-native.o"
 ls -l "$OUT"

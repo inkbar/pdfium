@@ -20,7 +20,7 @@ git config --global --add safe.directory "*"
 for tool in gcc g++ ar nm readelf; do
   ln -sfn "/usr/bin/$tool" "$TOOLS/$MACHINE-linux-musl-$tool"
 done
-# The gn package brings samurai, whose ninja keeps no dependency log that package-native.sh can read.
+# The gn package brings samurai, whose ninja prints no dependency log, which the licences are read from.
 ln -sfn "$NINJA" "$TOOLS/ninja"
 
 # PDFium's build files need the GN revision DEPS names. Its binary is built for glibc, and Alpine's
