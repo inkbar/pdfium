@@ -15,7 +15,7 @@
 // fonts.cc
 void INK_Fonts_Install(void);
 
-typedef struct {
+typedef struct InkWriter {
   FPDF_FILEWRITE base;
   unsigned char* data;
   size_t size;

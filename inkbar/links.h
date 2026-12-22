@@ -163,6 +163,10 @@ void INK_Json_Free(char* json);
 
 #ifdef __cplusplus
 }  // extern "C"
+#endif
+
+// For Inkbar's own sources; inkbar.h leaves it out.
+#if defined(__cplusplus) && !defined(INKBAR_INKBAR_H_)
 
 #include <stdint.h>
 
