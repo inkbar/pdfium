@@ -65,6 +65,7 @@
 #include "core/fpdfapi/parser/cpdf_syntax_parser.h"
 #include "core/fpdftext/cpdf_textpage.h"
 #include "core/fpdfdoc/cpdf_annot.h"
+#include "core/fpdfdoc/cpdf_color_utils.h"
 #include "core/fxcrt/cfx_read_only_span_stream.h"
 #include "core/fxcrt/compiler_specific.h"
 #include "core/fxcrt/data_vector.h"
@@ -74,6 +75,7 @@
 #include "core/fxge/dib/cfx_dibbase.h"
 #include "core/fxge/dib/cfx_dibitmap.h"
 #include "core/fxge/dib/fx_dib.h"
+#include "core/fxge/cfx_color.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
 #include "inkbar/redact.h"
 #include "inkbar/sanitize.h"
@@ -105,6 +107,9 @@ constexpr int kJpegLargestBlock = 16;
 constexpr float kBoxMinSize = 4.0f;
 constexpr float kBoxDarkBelow = 0.2f;
 constexpr float kBoxLightAbove = 0.98f;
+// An annotation's interior colour with every channel at least this, of 255,
+// is near white and makes it no candidate.
+constexpr long kNearWhite = 245;
 // PDFium's content parser leaves a form nested deeper than this unparsed and
 // empty (kMaxFormLevel in cpdf_streamcontentparser.cpp), though another
 // viewer may draw it. Meeting one fails the inspection.
@@ -1602,6 +1607,8 @@ struct Entry {
   const CPDF_PageObject* own_object = nullptr;
   const CPDF_Dictionary* own_annot = nullptr;
   Counts counts;
+  // What forms tagged as overlays hold, when the context counts it.
+  Counts marked;
 };
 
 // The paint order of the page content, forms taken at their place, and which
@@ -1626,6 +1633,8 @@ struct Context {
   // Regions given: forms tagged /INKB_Overlay are an apply's own drawing.
   // Without regions the tag is not trusted.
   const bool strict;
+  // Regions given: what tagged forms hold is counted apart, not left out.
+  bool count_marked = false;
   // Each Type 3 glyph procedure read so far: whether it could be read, and
   // the bounds of what it draws, in glyph space.
   struct Glyph {
@@ -1839,8 +1848,16 @@ struct MaskScope {
 
 class Walker {
  public:
-  Walker(Entry* entry, const CPDF_PathRedactor* redactor, Context* context)
-      : entry_(entry), redactor_(redactor), context_(context) {}
+  // Counts into |counts|: the entry's own, or its marked ones for a walker
+  // of tagged forms.
+  Walker(Entry* entry,
+         Counts* counts,
+         const CPDF_PathRedactor* redactor,
+         Context* context)
+      : entry_(entry),
+        counts_(counts),
+        redactor_(redactor),
+        context_(context) {}
 
   // Counts what |holder| holds under the regions. |clips| are the clips of
   // the form objects it is painted through.
@@ -1872,26 +1889,25 @@ class Walker {
       }
       if (CPDF_FormObject* form_object = object->AsForm()) {
         CPDF_Form* form = form_object->form();
-        if (!form || (context_->strict && FormHas(form, kOverlayKey))) {
+        if (!form) {
           continue;
         }
-        if (FormHas(form, kPageCopyKey) && !page) {
-          // The copy's /Matrix is the page matrix (rotation and box origin),
-          // and its content is parsed through it: undo it for page space.
-          Holder(form, form->GetDict()->GetMatrixFor("Matrix").GetInverse(),
-                 Scope::kPageCopy, true, depth + 1, Clips(), nullptr);
+        if (context_->strict && !Marked() && FormHas(form, kOverlayKey)) {
+          if (context_->count_marked) {
+            // Another walker, so that what it has read once is still read
+            // here when the page uses it outside the tagged form.
+            if (!marked_walker_) {
+              marked_walker_ = std::make_unique<Walker>(
+                  entry_, &entry_->marked, redactor_, context_);
+            }
+            marked_walker_->in_group_ = in_group_;
+            marked_walker_->FormObject(form_object, to_page, scope, counted,
+                                       depth, clips, inherited);
+          }
           continue;
         }
-        if ((!page || Before(object)) && PaintsIn(object, to_page, clips)) {
-          Group(object, to_page, inherited, scope, counted, depth);
-        }
-        Clips inner = clips;
-        if (form_object->clip_path().HasRef()) {
-          inner.push_back({form_object->clip_path(), to_page});
-        }
-        MaskScope mask;
-        Holder(form, form_object->form_matrix() * to_page, scope, counted,
-               depth + 1, inner, MaskOn(object, to_page, inherited, &mask));
+        FormObject(form_object, to_page, scope, counted, depth, clips,
+                   inherited);
         continue;
       }
       if (page && !Before(object)) {
@@ -1905,13 +1921,13 @@ class Walker {
           std::set<const CPDF_Object*> chain;
           const Found found = CellsOf(object, &chain);
           if (counted) {
-            entry_->counts.pattern_content += found.content;
+            counts_->pattern_content += found.content;
           }
           if (draws && found.drawing) {
-            ++entry_->counts.paths;
+            ++counts_->paths;
           }
           if (draws && PictureShadingPattern(object, to_page)) {
-            ++entry_->counts.paths;
+            ++counts_->paths;
           }
         }
       }
@@ -1921,33 +1937,33 @@ class Walker {
           const unsigned chars =
               TextChars(*text, to_page) + Type3Reach(*text, to_page, holder);
           if (page) {
-            entry_->counts.text_chars += chars;
+            counts_->text_chars += chars;
             if (in_group_) {
               // Text extraction, the page's second test, does not read a
               // mask's group.
-              entry_->counts.text_chars_second += AdvanceChars(*text, to_page);
+              counts_->text_chars_second += AdvanceChars(*text, to_page);
             }
           } else {
-            entry_->counts.annotation_text += chars;
-            entry_->counts.annotation_text_second +=
+            counts_->annotation_text += chars;
+            counts_->annotation_text_second +=
                 AdvanceChars(*text, to_page);
           }
         }
       } else if (CPDF_ImageObject* image = object->AsImage()) {
         if (counted && ImageCounts(*image, to_page)) {
-          ++(page ? entry_->counts.images_not_blank
-                  : entry_->counts.annotation_images);
+          ++(page ? counts_->images_not_blank
+                  : counts_->annotation_images);
         }
       } else if (CPDF_PathObject* path = object->AsPath()) {
         if (draws && (PathCrosses(*redactor_, *path, to_page) ||
                      PathSampleInside(*path, to_page))) {
-          ++entry_->counts.paths;
+          ++counts_->paths;
         }
       } else if (CPDF_ShadingObject* shading = object->AsShading()) {
         if (draws && (PictureShading(shading->pattern(),
                                     shading->matrix() * to_page) ||
                      ShadingCounts(*shading, to_page))) {
-          ++entry_->counts.paths;
+          ++counts_->paths;
         }
       }
     }
@@ -2029,6 +2045,38 @@ class Walker {
   }
 
  private:
+  // Whether this walker reads tagged forms.
+  bool Marked() const { return counts_ == &entry_->marked; }
+
+  // Counts what a form object and the soft mask on it hold.
+  void FormObject(CPDF_FormObject* object,
+                  const CFX_Matrix& to_page,
+                  Scope scope,
+                  bool counted,
+                  int depth,
+                  const Clips& clips,
+                  const MaskScope* inherited) {
+    const bool page = scope == Scope::kPage;
+    CPDF_Form* form = object->form();
+    if (FormHas(form, kPageCopyKey) && !page) {
+      // The copy's /Matrix is the page matrix (rotation and box origin),
+      // and its content is parsed through it: undo it for page space.
+      Holder(form, form->GetDict()->GetMatrixFor("Matrix").GetInverse(),
+             Scope::kPageCopy, true, depth + 1, Clips(), nullptr);
+      return;
+    }
+    if ((!page || Before(object)) && PaintsIn(object, to_page, clips)) {
+      Group(object, to_page, inherited, scope, counted, depth);
+    }
+    Clips inner = clips;
+    if (object->clip_path().HasRef()) {
+      inner.push_back({object->clip_path(), to_page});
+    }
+    MaskScope mask;
+    Holder(form, object->form_matrix() * to_page, scope, counted, depth + 1,
+           inner, MaskOn(object, to_page, inherited, &mask));
+  }
+
   // The second test for a path: a vertex or a sampled point of it strictly
   // inside a shrunk region. Paths whose box misses the regions are skipped.
   bool PathSampleInside(const CPDF_PathObject& path,
@@ -2207,8 +2255,8 @@ class Walker {
       return;
     }
     if (!form) {
-      ++(scope == Scope::kPage ? entry_->counts.paths
-                               : entry_->counts.annotation_text);
+      ++(scope == Scope::kPage ? counts_->paths
+                               : counts_->annotation_text);
       return;
     }
     group_stack_.insert(id);
@@ -3029,6 +3077,7 @@ class Walker {
                 std::vector<std::pair<const CFX_Path*, int>>>;
 
   Entry* const entry_;
+  Counts* const counts_;
   const CPDF_PathRedactor* const redactor_;
   Context* const context_;
   std::map<ShadingKey, std::pair<CPDF_ClipPath, bool>> shadings_;
@@ -3047,6 +3096,8 @@ class Walker {
   // The groups being read, so that one that masks its own content ends.
   std::set<const CPDF_Stream*> group_stack_;
   int in_group_ = 0;
+  // Reads the forms tagged as overlays. Made on first use.
+  std::unique_ptr<Walker> marked_walker_;
 };
 
 // Whether text placed by |m| runs along the page's x axis, or along its y
@@ -3062,8 +3113,9 @@ bool AlongY(const CFX_Matrix& m) {
 // character, against the shrunk regions. The box is the tight box, widened
 // along the line to the loose box when the line is upright or sideways, and
 // the two boxes together for any other text. Text extraction reads the page
-// content and its forms.
-unsigned ExtractedChars(Context* context, const Entry& entry) {
+// content and its forms. With regions given, |marked| picks the text of forms
+// tagged as overlays, or all the other text.
+unsigned ExtractedChars(Context* context, const Entry& entry, bool marked) {
   if (!context->text_page) {
     context->text_page = std::make_unique<CPDF_TextPage>(context->page, false);
   }
@@ -3075,10 +3127,12 @@ unsigned ExtractedChars(Context* context, const Entry& entry) {
     if (info.char_type() == CPDF_TextPage::CharType::kGenerated) {
       continue;
     }
-    if (const CPDF_TextObject* object = info.text_object()) {
-      if (context->strict && index.in_overlay.count(object)) {
-        continue;
-      }
+    const CPDF_TextObject* source = info.text_object();
+    if (context->strict &&
+        (source && index.in_overlay.count(source) > 0) != marked) {
+      continue;
+    }
+    if (const CPDF_TextObject* object = source) {
       auto it = index.order.find(object);
       if (it != index.order.end() && it->second >= entry.before) {
         continue;
@@ -3264,6 +3318,93 @@ std::optional<CFX_FloatRect> AnnotationBox(CPDF_Page* page,
   return path ? OpaqueFilledBox(*path, to_page) : std::nullopt;
 }
 
+// Forms in the page content tagged as overlays, whatever they draw. An apply
+// leaves one over what it removed, and a file from elsewhere can tag anything.
+void FindOverlays(CPDF_PageObjectHolder* holder,
+                  const CFX_Matrix& to_page,
+                  int depth,
+                  Context* context,
+                  std::vector<Entry>* entries) {
+  if (depth > kFormLevelLimit) {
+    context->failed = true;
+    return;
+  }
+  for (auto it = holder->begin(); it != holder->end(); ++it) {
+    CPDF_FormObject* object = it->get()->AsForm();
+    CPDF_Form* form = object ? object->form() : nullptr;
+    if (!form) {
+      continue;
+    }
+    const CFX_Matrix placed = object->form_matrix() * to_page;
+    if (FormHas(form, kOverlayKey)) {
+      RetainPtr<const CPDF_Dictionary> dict = form->GetDict();
+      CFX_FloatRect box = (dict->GetMatrixFor("Matrix") * placed)
+                              .TransformRect(dict->GetRectFor("BBox"));
+      box.Normalize();
+      if (box.IsEmpty()) {
+        // No box of its own: what it draws bounds it.
+        box = to_page.TransformRect(object->GetRect());
+        box.Normalize();
+      }
+      Entry entry = BoxEntry("overlay", box, context->index.order[object]);
+      entry.own_object = object;
+      entries->push_back(std::move(entry));
+    }
+    FindOverlays(form, placed, depth + 1, context, entries);
+  }
+}
+
+// Whether an annotation has an interior colour that is not near white.
+bool FilledInColour(const CPDF_Dictionary* annot) {
+  RetainPtr<const CPDF_Array> interior = annot->GetArrayFor("IC");
+  if (!interior) {
+    return false;
+  }
+  const CFX_Color colour = fpdfdoc::CFXColorFromArray(*interior);
+  if (colour.nColorType == CFX_Color::Type::kTransparent) {
+    return false;
+  }
+  const CFX_Color rgb = colour.ConvertColorType(CFX_Color::Type::kRGB);
+  // In 8-bit levels, as the file's decimals round.
+  auto near_white = [](float channel) {
+    return std::lround(channel * 255) >= kNearWhite;
+  };
+  return !(near_white(rgb.fColor1) && near_white(rgb.fColor2) &&
+           near_white(rgb.fColor3));
+}
+
+// What INK_INSPECT_WIDE_CANDIDATES adds to |entries|, FindCandidates' own.
+void FindWideCandidates(Context* context, std::vector<Entry>* entries) {
+  std::set<const CPDF_Dictionary*> listed;
+  for (const Entry& entry : *entries) {
+    listed.insert(entry.own_annot);
+  }
+  FindOverlays(context->page, CFX_Matrix(), 0, context, entries);
+  RetainPtr<const CPDF_Array> annots = context->page->GetAnnotsArray();
+  for (size_t i = 0; annots && i < annots->size(); ++i) {
+    RetainPtr<const CPDF_Dictionary> annot = annots->GetDictAt(i);
+    if (!annot || listed.count(annot.Get())) {
+      continue;
+    }
+    const ByteString subtype = annot->GetNameFor("Subtype");
+    const bool ink = subtype == "Ink";
+    const bool shape =
+        subtype == "Square" || subtype == "Circle" || subtype == "Polygon";
+    if (!ink && !(shape && FilledInColour(annot.Get()))) {
+      continue;
+    }
+    CFX_FloatRect rect = annot->GetRectFor("Rect");
+    rect.Normalize();
+    if (rect.IsEmpty()) {
+      continue;
+    }
+    Entry entry = BoxEntry(ink ? "annotation-ink" : "annotation-shape", rect,
+                           context->index.content_count + i);
+    entry.own_annot = annot.Get();
+    entries->push_back(std::move(entry));
+  }
+}
+
 std::vector<Entry> FindCandidates(Context* context) {
   CPDF_Page* page = context->page;
   const size_t content = context->index.content_count;
@@ -3389,7 +3530,7 @@ int UnremovableUnder(CPDF_Page* page, std::vector<Entry>* entries) {
   for (Entry& entry : *entries) {
     std::unique_ptr<CPDF_PathRedactor> redactor = Prepare(&context, &entry);
     if (redactor) {
-      Walker walker(&entry, redactor.get(), &context);
+      Walker walker(&entry, &entry.counts, redactor.get(), &context);
       walker.Unremovable(page, CFX_Matrix(), 0, Clips(), nullptr);
     }
     if (context.failed || context.work.spent) {
@@ -3412,13 +3553,16 @@ void Inspect(Context* context, Entry* entry) {
     return;
   }
   CPDF_Page* page = context->page;
-  Walker walker(entry, redactor.get(), context);
+  Walker walker(entry, &entry->counts, redactor.get(), context);
   walker.Holder(page, CFX_Matrix(), Scope::kPage, true, 0, Clips(), nullptr);
   if (context->work.spent) {
     context->failed = true;
     return;
   }
-  entry->counts.text_chars_second += ExtractedChars(context, *entry);
+  entry->counts.text_chars_second += ExtractedChars(context, *entry, false);
+  if (context->count_marked) {
+    entry->marked.text_chars_second += ExtractedChars(context, *entry, true);
+  }
 
   const size_t content = context->index.content_count;
   RetainPtr<const CPDF_Array> annots = page->GetAnnotsArray();
@@ -3459,10 +3603,11 @@ void Inspect(Context* context, Entry* entry) {
     }
   }
   // A region counts content when either test finds it.
-  Counts& counts = entry->counts;
-  counts.text_chars = std::max(counts.text_chars, counts.text_chars_second);
-  counts.annotation_text =
-      std::max(counts.annotation_text, counts.annotation_text_second);
+  for (Counts* counts : {&entry->counts, &entry->marked}) {
+    counts->text_chars = std::max(counts->text_chars, counts->text_chars_second);
+    counts->annotation_text =
+        std::max(counts->annotation_text, counts->annotation_text_second);
+  }
 }
 
 // -- Reports -----------------------------------------------------------------
@@ -3488,7 +3633,7 @@ char* Copy(const std::string& text) {
   return report;
 }
 
-std::string PageReport(const std::vector<Entry>& entries) {
+std::string PageReport(const std::vector<Entry>& entries, bool marked) {
   std::string out = "{\"regions\":[";
   for (size_t i = 0; i < entries.size(); ++i) {
     const Entry& e = entries[i];
@@ -3510,6 +3655,15 @@ std::string PageReport(const std::vector<Entry>& entries) {
     AppendField(&out, "patternContent", e.counts.pattern_content);
     AppendField(&out, "annotationText", e.counts.annotation_text);
     AppendField(&out, "annotationImages", e.counts.annotation_images);
+    if (marked) {
+      // Every count of a tagged form lands in one of the three.
+      AppendField(&out, "markedTextChars",
+                  e.marked.text_chars + e.marked.annotation_text);
+      AppendField(&out, "markedImagesNotBlank",
+                  e.marked.images_not_blank + e.marked.annotation_images);
+      AppendField(&out, "markedPaths",
+                  e.marked.paths + e.marked.pattern_content);
+    }
     out += "}";
   }
   out += "]}";
@@ -3735,7 +3889,16 @@ char* INK_Inspect_Page(FPDF_DOCUMENT doc,
                        int page_index,
                        const float* quads,
                        int count) {
-  if (count < 0 || (count > 0 && !quads)) {
+  return INK_Inspect_PageEx(doc, page_index, quads, count, 0);
+}
+
+char* INK_Inspect_PageEx(FPDF_DOCUMENT doc,
+                         int page_index,
+                         const float* quads,
+                         int count,
+                         int flags) {
+  if (count < 0 || (count > 0 && !quads) ||
+      (flags & ~(INK_INSPECT_COUNT_MARKED | INK_INSPECT_WIDE_CANDIDATES))) {
     return nullptr;
   }
   std::vector<Entry> entries;
@@ -3755,10 +3918,14 @@ char* INK_Inspect_Page(FPDF_DOCUMENT doc,
   {
     ScopedFPDFPageView view(handle);
     Context context(view.Get(), /*strict=*/count > 0);
+    context.count_marked = count > 0 && (flags & INK_INSPECT_COUNT_MARKED);
     ChargePage(&context);
     IndexHolder(context.page, false, 0, &context);
     if (count == 0) {
       entries = FindCandidates(&context);
+      if (flags & INK_INSPECT_WIDE_CANDIDATES) {
+        FindWideCandidates(&context, &entries);
+      }
     }
     for (Entry& entry : entries) {
       Inspect(&context, &entry);
@@ -3769,7 +3936,7 @@ char* INK_Inspect_Page(FPDF_DOCUMENT doc,
       }
     }
     if (!context.failed) {
-      report = PageReport(entries);
+      report = PageReport(entries, context.count_marked);
     }
   }
   FPDF_ClosePage(handle);

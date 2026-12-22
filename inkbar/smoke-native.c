@@ -154,6 +154,188 @@ static void ImportsAPage(Bytes file) {
   FPDF_CloseDocument(source);
 }
 
+static unsigned Occurrences(const char* text, const char* what) {
+  unsigned count = 0;
+  for (const char* at = text; (at = strstr(at, what)); at += strlen(what))
+    ++count;
+  return count;
+}
+
+// INK_Inspect_PageEx over |rect| on page 0, or the candidates without one.
+static char* InspectEx(FPDF_DOCUMENT doc, const FS_RECTF* rect, int flags) {
+  FS_QUADPOINTSF quad = QuadOf(rect ? *rect : (FS_RECTF){0, 0, 0, 0});
+  char* report =
+      INK_Inspect_PageEx(doc, 0, rect ? &quad.x1 : NULL, rect ? 1 : 0, flags);
+  EXPECT(report);
+  return report;
+}
+
+// With no flags the two calls answer alike.
+static void ExpectSameReport(FPDF_DOCUMENT doc, const FS_RECTF* rect) {
+  FS_QUADPOINTSF quad = QuadOf(rect ? *rect : (FS_RECTF){0, 0, 0, 0});
+  char* plain = INK_Inspect_Page(doc, 0, rect ? &quad.x1 : NULL, rect ? 1 : 0);
+  char* flagged = InspectEx(doc, rect, 0);
+  EXPECT(plain);
+  EXPECT(strcmp(plain, flagged) == 0);
+  EXPECT(!strstr(flagged, "marked"));
+  INK_Inspect_Free(plain);
+  INK_Inspect_Free(flagged);
+}
+
+// An overlay's own drawing is reported apart with INK_INSPECT_COUNT_MARKED,
+// and counts as any other content once its tag is gone.
+static void CountsMarkedContent(Bytes file) {
+  FPDF_DOCUMENT doc = Open(file);
+  FPDF_PAGE page = FPDF_LoadPage(doc, 0);
+  EXPECT(page);
+  FS_RECTF whole = PageRect(page);
+  ExpectSameReport(doc, &whole);
+
+  char content[160];
+  int length = snprintf(content, sizeof(content),
+                        "0 g 0 0 %g %g re f 1 g BT /F1 12 Tf 20 20 Td (ID 123) "
+                        "Tj ET",
+                        whole.right, whole.top);
+  INK_APPEARANCE* overlay =
+      INK_Appearance_New(doc, 0, 0, whole.right, whole.top,
+                         (const unsigned char*)content, (size_t)length, 0);
+  EXPECT(overlay);
+  EXPECT(INK_Appearance_AddFont(overlay, "F1", "Helvetica"));
+  FPDF_ANNOTATION mark = AddMark(page, whole);
+  EXPECT(INK_Redact_SetOverlay(doc, mark, overlay) == 1);
+  Apply(doc, page, mark);
+  FPDFPage_CloseAnnot(mark);
+  FPDF_ClosePage(page);
+  Bytes saved = Save(doc);
+  FPDF_CloseDocument(doc);
+
+  doc = Open(saved);
+  EXPECT(TextUnder(doc, whole) == 0);
+  ExpectSameReport(doc, &whole);
+  char* report = InspectEx(doc, &whole, INK_INSPECT_COUNT_MARKED);
+  EXPECT(Field(report, "textChars") == 0);
+  EXPECT(Field(report, "paths") == 0);
+  EXPECT(Field(report, "markedTextChars") == 6);
+  EXPECT(Field(report, "markedImagesNotBlank") == 0);
+  EXPECT(Field(report, "markedPaths") == 1);
+  INK_Inspect_Free(report);
+
+  // The tagged form is a candidate, whatever it draws.
+  ExpectSameReport(doc, NULL);
+  report = InspectEx(doc, NULL, 0);
+  EXPECT(Occurrences(report, "\"overlay\"") == 0);
+  INK_Inspect_Free(report);
+  report = InspectEx(doc, NULL, INK_INSPECT_WIDE_CANDIDATES);
+  EXPECT(Occurrences(report, "\"overlay\"") == 1);
+  INK_Inspect_Free(report);
+
+  EXPECT(INK_Redact_ClearOverlayTags(doc) == 1);
+  EXPECT(TextUnder(doc, whole) == 6);
+  EXPECT(INK_Redact_ClearOverlayTags(doc) == 0);
+  EXPECT(INK_Redact_ClearOverlayTags(NULL) == -1);
+  // A flag this version does not know fails, rather than go unheeded.
+  EXPECT(!INK_Inspect_PageEx(doc, 0, NULL, 0, 1 << 30));
+  FPDF_CloseDocument(doc);
+  free(saved.data);
+}
+
+// A tagged form that paints with a tiling pattern whose cell holds text, and
+// the page painting with the same pattern after it: each is reported, the
+// first as marked content, the second as it is without the tag.
+static void CountsMarkedPatterns(void) {
+  static const char kPdf[] =
+      "%PDF-1.7\n"
+      "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+      "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+      "/Contents 4 0 R /Resources << /XObject << /Fm 5 0 R >> "
+      "/Pattern << /P 6 0 R >> >> >>\nendobj\n"
+      "4 0 obj\n<< /Length 53 >>\nstream\n"
+      "/Fm Do /Pattern cs /P scn 120 20 60 60 re f          \n"
+      "endstream\nendobj\n"
+      "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
+      "/INKB_Overlay true /Resources << /Pattern << /P 6 0 R >> >> "
+      "/Length 38 >>\nstream\n"
+      "/Pattern cs /P scn 20 20 60 60 re f   \n"
+      "endstream\nendobj\n"
+      "6 0 obj\n<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 "
+      "/BBox [0 0 40 40] /XStep 40 /YStep 40 "
+      "/Resources << /Font << /F1 7 0 R >> >> /Length 38 >>\nstream\n"
+      "BT /F1 12 Tf 5 5 Td (AB) Tj ET        \n"
+      "endstream\nendobj\n"
+      "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+      "trailer\n<< /Root 1 0 R /Size 8 >>\n%%EOF\n";
+  FPDF_DOCUMENT doc = Open((Bytes){(unsigned char*)kPdf, sizeof(kPdf) - 1});
+  FS_RECTF tagged = {25, 75, 75, 25};
+  FS_RECTF both = {10, 190, 190, 10};
+
+  char* report = InspectEx(doc, &tagged, INK_INSPECT_COUNT_MARKED);
+  EXPECT(Field(report, "patternContent") == 0);
+  EXPECT(Field(report, "paths") == 0);
+  // The two characters of the cell, and the path painted with it.
+  EXPECT(Field(report, "markedPaths") == 3);
+  INK_Inspect_Free(report);
+
+  report = InspectEx(doc, &both, INK_INSPECT_COUNT_MARKED);
+  EXPECT(Field(report, "patternContent") == 2);
+  EXPECT(Field(report, "paths") == 1);
+  EXPECT(Field(report, "markedPaths") == 3);
+  INK_Inspect_Free(report);
+  FPDF_CloseDocument(doc);
+}
+
+static void AddShape(FPDF_PAGE page,
+                     FPDF_ANNOTATION_SUBTYPE subtype,
+                     FS_RECTF rect,
+                     int grey) {
+  FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(page, subtype);
+  EXPECT(annot);
+  EXPECT(FPDFAnnot_SetRect(annot, &rect));
+  if (grey >= 0) {
+    EXPECT(EPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_InteriorColor,
+                              (unsigned)grey, (unsigned)grey, (unsigned)grey));
+  }
+  FPDFPage_CloseAnnot(annot);
+}
+
+// Shapes and ink over text are candidates with INK_INSPECT_WIDE_CANDIDATES
+// only, and a shape filled near white never is.
+static void FindsWideCandidates(Bytes file) {
+  FPDF_DOCUMENT doc = Open(file);
+  FPDF_PAGE page = FPDF_LoadPage(doc, 0);
+  EXPECT(page);
+  FS_RECTF whole = PageRect(page);
+  AddShape(page, FPDF_ANNOT_CIRCLE, whole, 128);
+  AddShape(page, FPDF_ANNOT_SQUARE, whole, 250);
+  AddShape(page, FPDF_ANNOT_INK, whole, -1);
+  // Not filled.
+  AddShape(page, FPDF_ANNOT_SQUARE, whole, -1);
+  FPDF_ClosePage(page);
+
+  ExpectSameReport(doc, NULL);
+  char* report = InspectEx(doc, NULL, 0);
+  EXPECT(Occurrences(report, "\"kind\"") == 0);
+  INK_Inspect_Free(report);
+
+  report = InspectEx(doc, NULL, INK_INSPECT_WIDE_CANDIDATES);
+  EXPECT(Occurrences(report, "\"kind\"") == 2);
+  EXPECT(Occurrences(report, "\"annotation-shape\"") == 1);
+  EXPECT(Occurrences(report, "\"annotation-ink\"") == 1);
+  // What lies under one is counted.
+  EXPECT(Field(report, "textChars") > 0);
+  INK_Inspect_Free(report);
+
+  // 245 is near white and 244 is not.
+  page = FPDF_LoadPage(doc, 0);
+  AddShape(page, FPDF_ANNOT_SQUARE, whole, 245);
+  AddShape(page, FPDF_ANNOT_SQUARE, whole, 244);
+  FPDF_ClosePage(page);
+  report = InspectEx(doc, NULL, INK_INSPECT_WIDE_CANDIDATES);
+  EXPECT(Occurrences(report, "\"annotation-shape\"") == 2);
+  INK_Inspect_Free(report);
+  FPDF_CloseDocument(doc);
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: smoke-native <file.pdf>\n");
@@ -164,6 +346,9 @@ int main(int argc, char** argv) {
   ReadsAFile(file);
   RedactsAPage(file);
   ImportsAPage(file);
+  CountsMarkedContent(file);
+  CountsMarkedPatterns();
+  FindsWideCandidates(file);
   INK_Destroy();
   free(file.data);
   puts("smoke-native: ok");

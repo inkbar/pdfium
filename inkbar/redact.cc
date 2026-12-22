@@ -198,4 +198,24 @@ int INK_Redact_ApplyPage(FPDF_DOCUMENT doc,
   return 1;
 }
 
+int INK_Redact_ClearOverlayTags(FPDF_DOCUMENT doc) {
+  ScopedFPDFDocumentView view(doc);
+  CPDF_Document* pdf = view.Get();
+  if (!pdf) {
+    return -1;
+  }
+  int cleared = 0;
+  const uint32_t last = pdf->GetLastObjNum();
+  for (uint32_t objnum = 1; objnum <= last; ++objnum) {
+    // A form is a stream, and a stream is always an object of its own.
+    RetainPtr<CPDF_Stream> stream =
+        ToStream(pdf->GetMutableIndirectObject(objnum));
+    if (stream && stream->GetDict()->KeyExist(kOverlayKey)) {
+      stream->GetMutableDict()->RemoveFor(kOverlayKey);
+      ++cleared;
+    }
+  }
+  return cleared;
+}
+
 }  // extern "C"

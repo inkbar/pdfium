@@ -76,6 +76,13 @@ char* INK_Redact_Unremovable(FPDF_DOCUMENT doc,
                              const float* quads,
                              int count);
 
+// Removes the /INKB_Overlay key from every form in the document that has it,
+// so that INK_Inspect_Page counts what those forms hold as it counts any
+// other content. For a file from elsewhere, whose tags are not ours to trust,
+// before anything is applied to it. Returns how many forms had the key, or -1
+// on failure.
+int INK_Redact_ClearOverlayTags(FPDF_DOCUMENT doc);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
