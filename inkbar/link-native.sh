@@ -73,7 +73,22 @@ done
 cp "$LIB" "$OUT/libinkbar-pdfium.a"
 "$AR" qs "$OUT/libinkbar-pdfium.a" "$OUT"/obj/*.o
 
-# A static program needs every symbol, so this link fails when the archive is not complete.
+# The smoke check calls some of the functions. The archive must define all of them: those
+# exports.txt names and every INK_* function the public header declares.
+NM="${NM:-nm}"
+"$NM" --defined-only -g "$OUT/libinkbar-pdfium.a" 2>/dev/null |
+  awk '$2 == "T" || $2 == "W" { print $3 }' | sort -u > "$OUT/obj/defined"
+{
+  grep -vxE 'malloc|free' inkbar/exports.txt
+  "$CC" -E -P -I. -x c inkbar/inkbar.h | grep -oE '\bINK_[A-Za-z0-9_]+ *\(' | tr -d ' ('
+} | sort -u > "$OUT/obj/declared"
+MISSING="$(comm -23 "$OUT/obj/declared" "$OUT/obj/defined")"
+if [[ -n "$MISSING" ]]; then
+  echo "link-native: the archive does not define: ${MISSING//$'\n'/ }" >&2
+  exit 1
+fi
+
+# A static program needs every symbol it uses, those inside PDFium included.
 "$CC" -std=c11 -Wall -Werror -O2 -I. -c inkbar/smoke-native.c -o "$OUT/smoke-native.o"
 "$CXX" -static "$OUT/smoke-native.o" "$OUT/libinkbar-pdfium.a" -lm -lpthread -o "$OUT/smoke-native"
 

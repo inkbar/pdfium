@@ -76,10 +76,11 @@ char* INK_Redact_Unremovable(FPDF_DOCUMENT doc,
                              const float* quads,
                              int count);
 
-// Removes the /INKB_Overlay key from every form in the document that has it,
+// Removes the /INKB_Overlay key from every stream in the document that has it,
+// a form or not (the key means nothing on another stream),
 // so that INK_Inspect_Page counts what those forms hold as it counts any
 // other content. For a file from elsewhere, whose tags are not ours to trust,
-// before anything is applied to it. Returns how many forms had the key, or -1
+// before anything is applied to it. Returns how many streams had the key, or -1
 // on failure.
 int INK_Redact_ClearOverlayTags(FPDF_DOCUMENT doc);
 

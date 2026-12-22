@@ -207,7 +207,9 @@ int INK_Redact_ClearOverlayTags(FPDF_DOCUMENT doc) {
   int cleared = 0;
   const uint32_t last = pdf->GetLastObjNum();
   for (uint32_t objnum = 1; objnum <= last; ++objnum) {
-    // A form is a stream, and a stream is always an object of its own.
+    // A form is a stream, and a stream is always an object of its own. Not only
+    // those with /Subtype /Form: PDFium reads an appearance or a pattern as a
+    // form without it.
     RetainPtr<CPDF_Stream> stream =
         ToStream(pdf->GetMutableIndirectObject(objnum));
     if (stream && stream->GetDict()->KeyExist(kOverlayKey)) {

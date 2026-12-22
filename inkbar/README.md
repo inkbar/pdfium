@@ -152,7 +152,7 @@ A carrier that is also used somewhere the gate does not read stays in the file t
 
 Tags in the file are not trusted before an apply: forms tagged `/INKB_Overlay` or `/INKB_PageCopy` are read like any other. Annotation appearances are not read: the apply removes every annotation whose `/Rect` meets a region, and one whose `/Rect` does not is drawn inside that rectangle and cannot paint in the region.
 
-`INK_Redact_ClearOverlayTags` removes the `/INKB_Overlay` key from every form of a document and returns how many had it. After it, the check counts what those forms hold like any other content. A caller that applies redactions to a file from elsewhere calls it first, so that the only tags in the saved file are on overlays its own apply drew.
+`INK_Redact_ClearOverlayTags` removes the `/INKB_Overlay` key from every stream of a document, form or not, and returns how many had it. After it, the check counts what those forms hold like any other content. A caller that applies redactions to a file from elsewhere calls it first, so that the only tags in the saved file are on overlays its own apply drew.
 
 NULL from `INK_Redact_Unremovable` means it could not look: no such page, a bad quad, forms nested past PDFium's limit of 40, or the work budget spent. The page's own content is charged to the budget by its streams' stored bytes and its objects. A mask group, a pattern cell, a glyph procedure and an appearance are charged before they are parsed, by their decoded length, and by their objects after.
 

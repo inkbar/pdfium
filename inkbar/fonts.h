@@ -61,8 +61,10 @@ int INK_Fonts_PageNeeds(FPDF_DOCUMENT doc, int page_index);
 int INK_Fonts_TakeMisses(void);
 
 // Installs the font mapper's source of registered fonts. INK_Init calls it
-// after starting the library. Not exported.
+// after starting the library. Not exported, so not part of inkbar.h.
+#if !defined(INKBAR_INKBAR_H_)
 void INK_Fonts_Install(void);
+#endif
 
 #ifdef __cplusplus
 }  // extern "C"
